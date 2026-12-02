@@ -45,3 +45,6 @@ desktop.ini
 .venv-build/
 config_backup.json
 *.egg-info/
+
+# Bot/salon injectés au build (contient le token) — NE JAMAIS versionner
+_brand_defaults.py

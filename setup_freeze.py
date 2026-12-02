@@ -28,6 +28,8 @@ setup(
                 "customtkinter", "discord", "aiohttp", "PIL", "pygame", "cv2",
                 "numpy", "static_ffmpeg", "pystray", "requests", "certifi", "tkinter",
             ],
+            # import optionnel (try/except) -> cx_Freeze ne le détecte pas tout seul
+            "includes": ["_brand_defaults"] if (ROOT / "_brand_defaults.py").exists() else [],
             "include_msvcr": True,
         }
     },

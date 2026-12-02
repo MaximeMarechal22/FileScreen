@@ -24,6 +24,12 @@ if (-not (Test-Path $py)) {
 & $py -m pip install --quiet -r requirements.txt cx_Freeze
 if ($LASTEXITCODE -ne 0) { throw 'Installation des dépendances impossible' }
 
+# Bot + salon pré-configurés (_brand_defaults.py, hors dépôt). Source : variables
+# FILESCREEN_TOKEN / FILESCREEN_CHANNEL, sinon ~/filescreen_config.json. Le token
+# n'est jamais affiché ni versionné, seulement inclus dans l'exécutable construit.
+& $py make_brand_defaults.py
+if ($LASTEXITCODE -ne 0) { throw 'Génération de _brand_defaults.py impossible' }
+
 # ffmpeg embarqué : static_ffmpeg le télécharge dans son dossier, qui est ensuite
 # inclus dans l'exécutable (son des vidéos dispo dès le 1er lancement, hors ligne)
 & $py -c "from static_ffmpeg import run; print(run.get_or_fetch_platform_executables_else_raise()[0])"

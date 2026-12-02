@@ -1,5 +1,5 @@
 """
-FileScreen v2.6.0
+FileScreen v2.7.0
 - Bot Discord -> overlay image/video/texte en temps reel
 - Son video via ffmpeg embarque (static-ffmpeg)
 - Barre de progression correcte pour images et videos
@@ -22,10 +22,12 @@ FileScreen v2.6.0
   avec le vrai expediteur, test sur son ecran), libelles complets dans la barre laterale,
   notifications toast, bouton Rejouer dans l'historique ; rotation des ecrans (!vertical, !envers,
   !horizontal) chez ceux qui l'autorisent, retour automatique, boutons dans l'onglet GIF
+- v2.7: bot + salon pre-configures (l'app se connecte seule, rien a saisir), rotation
+  autorisee par defaut (desactivable, retour auto), restauration multi-ecrans fiabilisee
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.6.0"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.7.0"   # ← à incrémenter à chaque release publiée sur GitHub
 # URL de l'API GitHub Releases
 _GITHUB_API_URL = "https://api.github.com/repos/MaximeMarechal22/FileScreen/releases/latest"
 
@@ -206,15 +208,25 @@ threading.Thread(target=_load_heavy_libs, daemon=True).start()
 _APPDATA_DIR       = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FileScreen")
 CONFIG_FILE        = os.path.join(os.path.expanduser("~"), "filescreen_config.json")
 CONFIG_BACKUP_FILE = os.path.join(_APPDATA_DIR, "config_backup.json")
+
+# Bot + salon pré-configurés : injectés au build dans _brand_defaults.py (hors
+# du code source public). Ainsi l'app se connecte toute seule, sans que personne
+# ait à saisir quoi que ce soit. Absent (dépôt / sources) -> champs vides.
+try:
+    from _brand_defaults import DEFAULT_TOKEN as _BRAND_TOKEN, DEFAULT_CHANNEL as _BRAND_CHANNEL
+except Exception:
+    _BRAND_TOKEN = _BRAND_CHANNEL = ""
+
 DEFAULT_CONFIG = {
-    "token": "", "channel_id": "", "username": "",
+    "token": _BRAND_TOKEN, "channel_id": _BRAND_CHANNEL, "username": "",
     "volume": 50, "announce_sound": True, "display_duration": 8,
     "random_position": False, "position": "haut", "show_text": True,
     "accent_color": "#e63333",
     "auto_update_check": True,
     "auto_connect": True,          # connexion au bot dès le lancement
     "start_with_windows": False,   # lancement automatique à l'ouverture de session
-    "allow_screen_rotation": False,  # les autres peuvent tourner MON écran (!vertical…)
+    "allow_screen_rotation": True,   # par défaut : les autres peuvent tourner MON écran
+                                     # (sécurisé : retour auto, désactivable dans Réglages)
 }
 # Clés « précieuses » : jamais écrasées par une valeur vide venue d'un fichier abîmé
 _PRECIOUS_KEYS = ("token", "channel_id", "username")
@@ -260,6 +272,12 @@ def load_config():
             if not str(cfg.get(k, "")).strip() and str(backup.get(k, "")).strip():
                 cfg[k] = backup[k]
                 restored = True
+    # Bot/salon pré-configurés : complète ce qui est resté vide (ancien utilisateur
+    # qui met à jour, config réinitialisée…) pour que l'app reste connectée.
+    for k, v in (("token", _BRAND_TOKEN), ("channel_id", _BRAND_CHANNEL)):
+        if not str(cfg.get(k, "")).strip() and v:
+            cfg[k] = v
+            restored = True
     if restored or (main is None and backup is not None):
         try: save_config(cfg)
         except Exception as e: print(f"[CONFIG] Réécriture impossible : {e}")
@@ -2352,16 +2370,24 @@ def _current_mode(name):
         raise OSError(f"mode d'affichage illisible pour {name}")
     return dm
 
+# Champs DEVMODE : orientation | largeur | hauteur | position
+_DM_POSITION = 0x20; _DM_ORIENT = 0x80; _DM_W = 0x80000; _DM_H = 0x100000
+_CDS_TEST = 2   # vérifie sans appliquer ; 0 = changement dynamique NON enregistré
+
 def _set_orientation(name, orient, test=False):
     """orient : 0 = normal, 1 = 90°, 2 = 180°, 3 = 270°. True si accepté."""
     dm = _current_mode(name)
     if (dm.dmDisplayOrientation % 2) != (orient % 2):
         dm.dmPelsWidth, dm.dmPelsHeight = dm.dmPelsHeight, dm.dmPelsWidth
     dm.dmDisplayOrientation = orient
-    dm.dmFields = 0x80 | 0x80000 | 0x100000   # DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT
-    # flags 0 = changement dynamique NON enregistré ; 2 = CDS_TEST (vérifie sans appliquer)
-    res = _ct.windll.user32.ChangeDisplaySettingsExW(name, _ct.byref(dm), None, 2 if test else 0, None)
+    dm.dmFields = _DM_ORIENT | _DM_W | _DM_H
+    res = _ct.windll.user32.ChangeDisplaySettingsExW(name, _ct.byref(dm), None, _CDS_TEST if test else 0, None)
     return res == 0                            # DISP_CHANGE_SUCCESSFUL
+
+def _apply_mode(name, dm):
+    """Réapplique un DEVMODE complet (orientation + résolution + position), dynamiquement."""
+    dm.dmFields = _DM_ORIENT | _DM_W | _DM_H | _DM_POSITION
+    _ct.windll.user32.ChangeDisplaySettingsExW(name, _ct.byref(dm), None, 0, None)
 
 def parse_rotation(text):
     """Angle demandé par le message (0, 90, 180, 270) ou None."""
@@ -2384,9 +2410,9 @@ def restore_screens():
         orig, _rotation_state["orig"] = _rotation_state["orig"], None
     if not orig:
         return False
-    for name, o in orig.items():
+    for name, dm in orig.items():
         try:
-            _set_orientation(name, o)
+            _apply_mode(name, dm)    # mode complet : orientation + résolution + position
         except Exception as e:
             log(f"[ECRAN] Restauration impossible ({name}) : {e}")
     log("[ECRAN] Orientation d'origine rétablie")
@@ -2403,8 +2429,8 @@ def rotate_screens(angle, seconds=SCREEN_ROTATION_S):
     seconds = max(1, min(int(seconds), SCREEN_ROTATION_LONG_S))
     with _rotation_lock:
         devs = _display_devices()
-        if _rotation_state["orig"] is None:      # mémorise l'état AVANT la 1re rotation
-            _rotation_state["orig"] = {d: _current_mode(d).dmDisplayOrientation for d in devs}
+        if _rotation_state["orig"] is None:      # mémorise le mode COMPLET avant la 1re rotation
+            _rotation_state["orig"] = {d: _current_mode(d) for d in devs}
         done = []
         for d in devs:
             try:

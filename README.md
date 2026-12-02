@@ -59,10 +59,8 @@ https://tenor.com/view/... @alice !spin #grand #miroir
 
 1. Télécharge le dernier installeur `.exe` depuis la page [Releases](../../releases)
 2. Lance l'installeur et suis les étapes
-3. Au premier démarrage, renseigne dans les paramètres :
-   - le **token** de ton bot Discord
-   - l'**ID du salon** à écouter
-   - ton **pseudo** (pour le ciblage `@pseudo`)
+3. L'app est livrée **pré-configurée** (bot + salon) : elle se connecte toute seule au premier démarrage. Renseigne seulement ton **pseudo** dans l'onglet Connexion (pour le ciblage `@pseudo`).
+   - Pour utiliser **ton propre** bot, remplace le token et l'ID du salon dans l'onglet Connexion.
 
 > Le bot Discord doit avoir les permissions **Voir le salon**, **Lire l'historique des messages** et **Envoyer des messages** (pour l'onglet GIF) sur le salon configuré.
 > Dans le [portail développeur Discord](https://discord.com/developers/applications), onglet **Bot**, active **Message Content Intent** (les autres intents privilégiés ne sont pas nécessaires).
