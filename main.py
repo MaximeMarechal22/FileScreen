@@ -1,5 +1,5 @@
 """
-FileScreen v2.4.0
+FileScreen v2.5.0
 - Bot Discord -> overlay image/video/texte en temps reel
 - Son video via ffmpeg embarque (static-ffmpeg)
 - Barre de progression correcte pour images et videos
@@ -12,13 +12,19 @@ FileScreen v2.4.0
   WebP/APNG animes), commandes appliquees aux GIF, frames GIF correctes + preparation parallele,
   recherche de MaJ manuelle (Reglages) + toutes les 6 h, config sauvegardee/restauree (token + salon),
   la file d'attente ne se bloque plus sur un message ignore
+- v2.5: onglet Connexion repare, vrai statut de connexion (erreurs expliquees), seul l'intent
+  Message Content requis, connexion automatique, lancement avec Windows, journal
+  (%APPDATA%/FileScreen/filescreen.log), videos fluides (sans console ffmpeg, duree/taille
+  plafonnees, animations d'entree), animations spin/glitch/flou sur les textes, menu
+  « Effacer l'ecran » dans la zone de notification
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.4.0"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.5.0"   # ← à incrémenter à chaque release publiée sur GitHub
 # URL de l'API GitHub Releases
 _GITHUB_API_URL = "https://api.github.com/repos/MaximeMarechal22/FileScreen/releases/latest"
 
+import sys
 import tkinter as tk
 import threading
 import asyncio
@@ -201,6 +207,8 @@ DEFAULT_CONFIG = {
     "random_position": False, "position": "haut", "show_text": True,
     "accent_color": "#e63333",
     "auto_update_check": True,
+    "auto_connect": True,          # connexion au bot dès le lancement
+    "start_with_windows": False,   # lancement automatique à l'ouverture de session
 }
 # Clés « précieuses » : jamais écrasées par une valeur vide venue d'un fichier abîmé
 _PRECIOUS_KEYS = ("token", "channel_id", "username")
@@ -264,12 +272,67 @@ def save_config(cfg):
 _log_callback = None
 _log_lock = threading.Lock()
 
+LOG_FILE      = os.path.join(_APPDATA_DIR, "filescreen.log")
+_LOG_MAX_SIZE = 1_000_000   # au-delà, l'ancien journal devient filescreen.log.1
+
+def _write_log_file(line):
+    """Journal persistant : l'exe n'a pas de console, c'est le seul moyen de
+    comprendre un problème chez un utilisateur. Ne contient jamais le token."""
+    with _log_lock:
+        try:
+            os.makedirs(_APPDATA_DIR, exist_ok=True)
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > _LOG_MAX_SIZE:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
+        except Exception:
+            pass
+
+def _open_log_file():
+    try:
+        if not os.path.exists(LOG_FILE):
+            _write_log_file("[LOG] Journal créé")
+        os.startfile(LOG_FILE)
+    except Exception as e:
+        print(f"[LOG] Ouverture impossible : {e}")
+
 def log(msg):
-    print(msg)
+    try: print(msg)
+    except Exception: pass      # pas de console (exe) ou caractère non affichable
+    _write_log_file(str(msg))
     cb = _log_callback  # [PERF] lecture atomique locale évite race condition
     if cb is not None:
         try: cb(msg)
         except Exception: pass
+
+# ── lancement avec Windows ────────────────────────────────────────────────
+_RUN_KEY   = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE = "FileScreen"
+
+def _autostart_command():
+    """Commande lancée à l'ouverture de session (None si lancé depuis les sources)."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    return None
+
+def set_start_with_windows(enabled):
+    """Ajoute/retire FileScreen du démarrage (HKCU, sans droits administrateur)."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        cmd = _autostart_command()
+        if enabled and cmd:
+            winreg.SetValueEx(k, _RUN_VALUE, 0, winreg.REG_SZ, cmd)
+        else:
+            try: winreg.DeleteValue(k, _RUN_VALUE)
+            except FileNotFoundError: pass
+
+def is_start_with_windows():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, _RUN_VALUE)[0])
+    except Exception:
+        return False
 
 # ── auto-update ───────────────────────────────────────────────────────────
 _GITHUB_RELEASES_PAGE   = "https://github.com/MaximeMarechal22/FileScreen/releases/latest"
@@ -1300,6 +1363,11 @@ _GIF_MAX_LOOP_S        = 30     # durée max imposée par la lecture complète d
 _GIF_GRAND_MAX_UPSCALE = 3.0    # #grand peut agrandir un petit GIF jusqu'à x3
 _GIF_BLUR_S            = 0.6    # durée du défloutage de !flou sur un GIF
 _GIF_PIXEL_BUDGET      = 60_000_000   # frames x pixels max (~180 Mo en RGB)
+_VIDEO_MAX_S           = 60     # durée max d'une vidéo (s)
+_VIDEO_LONG_MAX_S      = 180    # … avec !long
+_VIDEO_MAX_BYTES       = 200_000_000   # taille max téléchargée
+# Lance ffmpeg sans ouvrir de fenêtre console (l'app n'a pas de console)
+_NO_WINDOW             = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def _fetch_media_bytes(sess, url, timeout=15):
     """Télécharge (ou lit depuis le cache LRU) le contenu d'une image / d'un GIF."""
@@ -1813,193 +1881,230 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
             if not _CV2_OK:
                 log("[OVERLAY] cv2 non disponible"); return
 
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-            log("[OVERLAY] Telechargement video...")
-            with sess.get(vid_url, timeout=30, stream=True) as r:
-                for chunk in r.iter_content(chunk_size=65536):
-                    tmp.write(chunk)
-            tmp.close()
-            tmp_path = tmp.name
+            # ── Téléchargement (taille plafonnée) ─────────────────────────
+            fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+            log("[OVERLAY] Téléchargement vidéo…")
+            try:
+                got = 0
+                with os.fdopen(fd, "wb") as fo, sess.get(vid_url, timeout=30, stream=True) as r:
+                    r.raise_for_status()
+                    for chunk in r.iter_content(chunk_size=65536):
+                        got += len(chunk)
+                        if got > _VIDEO_MAX_BYTES:
+                            raise IOError(f"vidéo trop lourde (> {_VIDEO_MAX_BYTES // 1_000_000} Mo)")
+                        fo.write(chunk)
+            except Exception as e:
+                log(f"[OVERLAY] Vidéo ignorée : {e}")
+                try: os.unlink(tmp_path)
+                except Exception: pass
+                return
 
             cap = cv2.VideoCapture(tmp_path)
-            if not cap.isOpened():
-                log("[OVERLAY] Impossible d'ouvrir la video")
-                os.unlink(tmp_path); return
+            raw_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            ok_first, first_bgr = cap.read() if cap.isOpened() else (False, None)
+            if not ok_first or raw_w <= 0 or raw_h <= 0:
+                log("[OVERLAY] Impossible d'ouvrir la vidéo")
+                cap.release()
+                try: os.unlink(tmp_path)
+                except Exception: pass
+                return
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+            if not (1 <= fps <= 240):
+                fps = 25.0
+            total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-            fps     = cap.get(cv2.CAP_PROP_FPS) or 25
-            total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            raw_w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            raw_h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            # Durée : vidéo jouée en entier, plafonnée (60 s ; 3 min avec !long ; !flash = 1 s)
+            if dur_override is None:
+                max_s = _VIDEO_MAX_S
+            elif dur_override >= 30:
+                max_s = _VIDEO_LONG_MAX_S
+            else:
+                max_s = float(dur_override)
+            total_s = total_f / fps if total_f > 0 else max_s
+            play_s  = max(0.5, min(total_s, max_s))
 
             if "grand" in modifiers:
-                scale = min(int(sw*0.80)/max(raw_w,1), int(sh*0.80)/max(raw_h,1), 1.0)
+                scale = min(int(sw * 0.80) / raw_w, int(sh * 0.80) / raw_h, 1.0)
             elif "petit" in modifiers:
-                scale = min(180/max(raw_w,1), 180/max(raw_h,1), 1.0)
+                scale = min(180 / raw_w, 180 / raw_h, 1.0)
             else:
-                scale = min(600/max(raw_w,1), 500/max(raw_h,1), 1.0)
-
-            VW = int(raw_w * scale); VH = int(raw_h * scale)
+                scale = min(600 / raw_w, 500 / raw_h, 1.0)
+            VW = max(2, int(raw_w * scale)); VH = max(2, int(raw_h * scale))
             CW = VW; CH = VH + BAR_H
 
-            text_overlay = None
+            # Calque commun : légende + badge auteur ; masque des coins arrondis
+            layer = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
             if clean_text:
-                fs = max(28, VW // 13); fv = _load_font(fs)
-                to_img = Image.new("RGBA", (CW, VH), (0,0,0,0))
-                td = ImageDraw.Draw(to_img)
-                lines = _wrap_text(clean_text, CW, fv, td, fs)
-                _draw_caption(td, lines, fv, fs, CW, VH, 0)
-                text_overlay = to_img
+                fs_v = max(16, VW // 13); font_v = _load_font(fs_v)
+                d_v = ImageDraw.Draw(layer)
+                _draw_caption(d_v, _wrap_text(clean_text, VW, font_v, d_v, fs_v),
+                              font_v, fs_v, VW, VH, BAR_H)
+            if author:
+                try:
+                    layer.alpha_composite(
+                        _build_author_badge(author, content.get("avatar_url", ""), VW), (8, 8))
+                except Exception as _be:
+                    log(f"[BADGE] {_be}")
+            has_layer = layer.getbbox() is not None
+            layer_rgb, layer_a = layer.convert("RGB"), layer.getchannel("A")
+            corner_mask = Image.new("L", (VW, VH), 0)
+            ImageDraw.Draw(corner_mask).rounded_rectangle([0, 0, VW - 1, VH - 1], radius=16, fill=255)
+            interp = cv2.INTER_AREA if VW < raw_w else cv2.INTER_LINEAR
+            flip = (-1 if ("retourne" in modifiers and "miroir" in modifiers)
+                    else 0 if "retourne" in modifiers else 1 if "miroir" in modifiers else None)
+            grey = "nb" in modifiers
 
+            def _compose(bgr):
+                if (bgr.shape[1], bgr.shape[0]) != (VW, VH):
+                    bgr = cv2.resize(bgr, (VW, VH), interpolation=interp)
+                if flip is not None:
+                    bgr = cv2.flip(bgr, flip)
+                rgb = (cv2.cvtColor(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2RGB)
+                       if grey else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                out = Image.new("RGB", (CW, CH), (255, 0, 255))
+                out.paste(Image.fromarray(rgb), (0, 0), corner_mask)
+                if has_layer:
+                    out.paste(layer_rgb, (0, 0), layer_a)
+                return out
+
+            first_img = _compose(first_bgr)
+
+            # Son : extrait par ffmpeg (sans fenêtre console), limité à la durée jouée
             audio_path = None
             if _PYGAME_OK and _FFMPEG_OK and volume > 0:
                 try:
-                    audio_path = tmp_path.replace(".mp4", "_audio.wav")
+                    audio_path = tmp_path[:-4] + "_audio.wav"
                     subprocess.run(
-                        [_FFMPEG_BIN, "-y", "-i", tmp_path, "-vn",
+                        [_FFMPEG_BIN, "-y", "-i", tmp_path, "-t", f"{play_s:.2f}", "-vn",
                          "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", audio_path],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    )
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=60, creationflags=_NO_WINDOW)
                     if not (os.path.exists(audio_path) and os.path.getsize(audio_path) > 0):
                         audio_path = None
-                    else:
-                        log("[SON] Audio extrait OK")
                 except Exception as e:
                     log(f"[SON] Erreur extraction audio: {e}"); audio_path = None
 
-            frame_interval = max(1, int(1000 / fps))
-            duration_ms    = int(total_f / fps * 1000)
-            steps          = max(1, duration_ms // frame_interval)
-            target_size    = (VW, VH)
+            def _show_video(anim=animation, vol=volume, mods=modifiers):
+                st = {"win": None, "t0": None, "idx": 0, "done": False, "snd": None,
+                      "snd_ready": False, "wait_from": None, "blur_end": None}
 
-            def _show_video(vw=VW, vh=VH, cw=CW, ch=CH, bh=BAR_H,
-                            fi=frame_interval, st=steps, to=text_overlay,
-                            ap=audio_path, tp=tmp_path, cp=cap, ts_=target_size,
-                            vol=volume, mods=modifiers,
-                            duration_ms=duration_ms, frame_interval=frame_interval,
-                            _author=author, _av_url=content.get("avatar_url",""),
-                            _cfg=config):
+                def _cleanup():
+                    try: cap.release()
+                    except Exception: pass
+                    if st["snd"] is not None:
+                        try: st["snd"].stop()
+                        except Exception: pass
+                    for p in (tmp_path, audio_path):
+                        if p:
+                            try: os.unlink(p)
+                            except Exception: pass
+
+                def _finish():
+                    if st["done"]: return
+                    st["done"] = True
+                    _cleanup()
+                    try:
+                        if st["win"] is not None and st["win"].winfo_exists():
+                            st["win"].destroy()
+                    except Exception: pass
+                    _signal_done()
+
                 try:
-                    x, y = _compute_position(_cfg, sw, sh, cw, ch)
-                    win  = tk.Toplevel(app_root)
+                    x, y = _compute_position(config, sw, sh, CW, CH)
+                    x = max(0, min(x, sw - CW)); y = max(0, min(y, sh - CH))
+                    win = tk.Toplevel(app_root); st["win"] = win
                     win.overrideredirect(True)
                     win.attributes("-topmost", True)
-                    win.geometry(f"{cw}x{ch}+{x}+{y}")
                     win.configure(bg="#FF00FF")
                     win.attributes("-transparentcolor", "#FF00FF")
-                    cv_w = tk.Canvas(win, width=cw, height=ch, bg="#FF00FF", highlightthickness=0)
+                    win.geometry(f"{CW}x{CH}+{x}+{y}")
+                    cv_w = tk.Canvas(win, width=CW, height=CH, bg="#FF00FF", highlightthickness=0)
                     cv_w.pack()
-                    img_id = cv_w.create_image(0, 0, anchor="nw")
-                    bar_id = cv_w.create_rectangle(0, vh, cw, ch, fill=C_RED, outline="")
-
-                    _badge_vid = None
-                    if _author:
-                        try: _badge_vid = _build_author_badge(_author, _av_url, cw)
-                        except Exception: pass
-
-                    snd_ref = [None]
-                    # Pré-chargement du son dans un thread pour ne pas bloquer tkinter
-                    _snd_ready = [False]
-                    _snd_load_err = [False]
-                    _audio_start_time = [None]  # horodatage du play()
+                    win._photo = ImageTk.PhotoImage(first_img)
+                    img_id = cv_w.create_image(0, 0, anchor="nw", image=win._photo)
+                    bar_id = cv_w.create_rectangle(0, VH, CW, CH, fill=C_RED, outline="")
 
                     def _preload_sound():
-                        if not (ap and _PYGAME_OK):
-                            _snd_ready[0] = True
-                            return
-                        try:
-                            snd = pygame.mixer.Sound(ap)
-                            snd.set_volume(max(0.0, min(1.0, vol / 100)))
-                            snd_ref[0] = snd
-                        except Exception as e:
-                            log(f"[SON] preload error: {e}")
-                            _snd_load_err[0] = True
-                        _snd_ready[0] = True
-
+                        if audio_path:
+                            try:
+                                snd = pygame.mixer.Sound(audio_path)
+                                snd.set_volume(max(0.0, min(1.0, vol / 100)))
+                                st["snd"] = snd
+                            except Exception as e:
+                                log(f"[SON] preload error: {e}")
+                        st["snd_ready"] = True
                     threading.Thread(target=_preload_sound, daemon=True).start()
 
-                    def _cleanup():
-                        cp.release()
-                        if snd_ref[0]:
-                            try: snd_ref[0].stop()
-                            except: pass
-                        for p in [tp, ap]:
-                            if p:
-                                try: os.unlink(p)
-                                except: pass
-
-                    def next_frame(step):
+                    def _tick():
+                        if st["done"]: return
                         if not win.winfo_exists():
-                            _cleanup(); _signal_done(); return
+                            _finish(); return
+                        now = time.time()
+                        if st["t0"] is None:
+                            # attend le son (max 3 s) pour démarrer image et son ensemble
+                            if not st["snd_ready"] and now - st["wait_from"] < 3:
+                                win.after(15, _tick); return
+                            st["t0"] = now
+                            if st["snd"] is not None:
+                                st["snd"].play()
+                        elapsed = now - st["t0"]
+                        if elapsed >= play_s:
+                            _finish(); return
+                        target = int(elapsed * fps)
+                        if target > st["idx"]:
+                            # en retard : on saute les frames intermédiaires (pas de seek coûteux)
+                            while st["idx"] < target - 1:
+                                if not cap.grab():
+                                    _finish(); return
+                                st["idx"] += 1
+                            ok, bgr = cap.read()
+                            if not ok:
+                                _finish(); return
+                            st["idx"] += 1
+                            img = _compose(bgr)
+                            if st["blur_end"] and now < st["blur_end"]:
+                                from PIL import ImageFilter
+                                img = img.filter(ImageFilter.GaussianBlur(
+                                    radius=12.0 * (st["blur_end"] - now) / _GIF_BLUR_S))
+                            win._photo = ImageTk.PhotoImage(img)
+                            cv_w.itemconfig(img_id, image=win._photo)
+                        cv_w.coords(bar_id, 0, VH, int(CW * max(0.0, 1.0 - elapsed / play_s)), CH)
+                        next_in = (st["idx"] + 1) / fps - (time.time() - st["t0"])
+                        win.after(max(1, int(next_in * 1000)), _tick)
 
-                        # Son prêt mais pas encore lancé → on joue et on note l'heure
-                        if _snd_ready[0] and _audio_start_time[0] is None:
-                            if snd_ref[0] and not _snd_load_err[0]:
-                                _audio_start_time[0] = time.time()
-                                snd_ref[0].play()
-                            else:
-                                _audio_start_time[0] = time.time()  # pas de son, on démarre quand même
+                    def _start_play():
+                        if st["done"] or not win.winfo_exists(): return
+                        st["wait_from"] = time.time()
+                        if anim == "flou":
+                            st["blur_end"] = time.time() + _GIF_BLUR_S
+                        _tick()
 
-                        # Sync : si le son a démarré, on positionne la vidéo sur le temps réel écoulé
-                        if _audio_start_time[0] is not None:
-                            elapsed_ms = (time.time() - _audio_start_time[0]) * 1000
-                            cp.set(cv2.CAP_PROP_POS_MSEC, elapsed_ms)
-
-                        ret, frame = cp.read()
-                        if not ret:
-                            _cleanup()
-                            try: win.destroy()
-                            except: pass
-                            _signal_done()
-                            return
-
-                        # step recalculé depuis la position réelle de la vidéo
-                        pos_ms = cp.get(cv2.CAP_PROP_POS_MSEC)
-                        real_step = max(0, int((duration_ms - pos_ms) / frame_interval))
-
-                        if (frame.shape[1], frame.shape[0]) != ts_:  # [PERF] resize conditionnel
-                            frame = cv2.resize(frame, ts_, interpolation=cv2.INTER_LINEAR)
-                        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        pil_f = Image.fromarray(frame_rgb)
-                        # modificateurs video frame par frame
-                        if "retourne" in mods:
-                            pil_f = pil_f.transpose(Image.FLIP_TOP_BOTTOM)
-                        if "miroir" in mods:
-                            pil_f = pil_f.transpose(Image.FLIP_LEFT_RIGHT)
-                        if "nb" in mods:
-                            pil_f = pil_f.convert("L").convert("RGB")
-                        if to:
-                            pil_f = pil_f.convert("RGBA")
-                            pil_f.alpha_composite(to)
-                            pil_f = pil_f.convert("RGB")
-                        pil_rgba = _round_corners(pil_f.convert("RGBA"), radius=16)
-                        canvas_v = Image.new("RGBA", (cw, ch), (255, 0, 255, 255))  # [PERF] fond chroma
-                        canvas_v.alpha_composite(pil_rgba, (0, 0))
-                        if _badge_vid:
-                            bx = 8; by = 8
-                            canvas_v.alpha_composite(_badge_vid.copy(), (bx, by))
-                        # [PERF] extraction mask une seule fois
-                        _cv_r, _cv_g, _cv_b, _cv_a = canvas_v.split()
-                        final_v = Image.new("RGB", (cw, ch), (255, 0, 255))
-                        final_v.paste(Image.merge("RGB", (_cv_r, _cv_g, _cv_b)), mask=_cv_a)
-                        photo = ImageTk.PhotoImage(final_v)
-                        cv_w.itemconfig(img_id, image=photo)
-                        win._frame_photo = photo
-                        frac = 1.0 - (pos_ms / duration_ms) if duration_ms > 0 else 0
-                        cv_w.coords(bar_id, 0, vh, int(cw * (1.0 - frac)), ch)
-                        if real_step > 0:
-                            win.after(fi, next_frame, real_step - 1)
-                        else:
-                            _cleanup()
-                            try: win.destroy()
-                            except: pass
-                            _signal_done()
-
-                    win.after(fi, next_frame, st)
-                    log(f"[OVERLAY] Video {cw}x{ch} {fps:.0f}fps mods={mods}")
+                    base = first_img.crop((0, 0, CW, VH))
+                    if anim == "fondu":
+                        _anim_fondu(win, cv_w, img_id, x, y, CW, CH, on_done=_start_play)
+                    elif anim == "zoom":
+                        _anim_zoom(win, cv_w, img_id, x, y, CW, CH, on_done=_start_play)
+                    elif anim == "chute":
+                        _anim_chute(win, cv_w, img_id, x, y, CW, CH, on_done=_start_play)
+                    elif anim == "spin":
+                        _anim_spin(win, cv_w, img_id, x, y, CW, CH, base, on_done=_start_play)
+                    elif anim == "glitch":
+                        _anim_glitch(win, cv_w, img_id, x, y, CW, CH, base, on_done=_start_play)
+                    elif anim == "tremble":
+                        _start_play()
+                        _anim_tremble(win, cv_w, img_id, x, y, CW, CH)
+                    elif anim == "yeet":
+                        _start_play()
+                        _anim_yeet(win, cv_w, img_id, x, y, CW, CH, sw, sh, on_done=_finish)
+                    else:
+                        _start_play()
+                    log(f"[OVERLAY] Vidéo {CW}x{CH} {fps:.0f} fps, {play_s:.1f}s "
+                        f"son={'oui' if audio_path else 'non'} anim={anim} mods={mods}")
                 except Exception as e:
                     log(f"[OVERLAY] Video UI error: {e}")
                     import traceback; log(traceback.format_exc())
-                    _signal_done()
+                    _finish()
 
             app_root.after(0, _show_video)
             return True
@@ -2037,6 +2142,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                 try:
                     photo = ImageTk.PhotoImage(si)
                     x, y  = _compute_position(config, sw, sh, sw_, sh_)
+                    x = max(0, min(x, sw - sw_)); y = max(0, min(y, sh - sh_))
                     win   = tk.Toplevel(app_root)
                     win.overrideredirect(True)
                     win.attributes("-topmost", True)
@@ -2052,6 +2158,8 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
 
                     def _start_bar():
                         _animate_bar(win, cv_w, bar_id, by0, sw_, bh, dur, ts, on_done=_signal_done)
+                        if anim == "flou":
+                            _apply_blur_effect(cv_w, img_id, si.crop((0, 0, sw_, by0)))
 
                     if anim == "fondu":
                         _anim_fondu(win, cv_w, img_id, x, y, sw_, sh_, on_done=_start_bar)
@@ -2059,6 +2167,12 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                         _anim_zoom(win, cv_w, img_id, x, y, sw_, sh_, on_done=_start_bar)
                     elif anim == "chute":
                         _anim_chute(win, cv_w, img_id, x, y, sw_, sh_, on_done=_start_bar)
+                    elif anim == "spin":
+                        _anim_spin(win, cv_w, img_id, x, y, sw_, sh_,
+                                   si.crop((0, 0, sw_, by0)), on_done=_start_bar)
+                    elif anim == "glitch":
+                        _anim_glitch(win, cv_w, img_id, x, y, sw_, sh_,
+                                     si.crop((0, 0, sw_, by0)), on_done=_start_bar)
                     elif anim == "tremble":
                         _anim_tremble(win, cv_w, img_id, x, y, sw_, sh_, on_done=_start_bar)
                     elif anim == "yeet":
@@ -2179,27 +2293,47 @@ def _emoji_only_url(text):
 bot = None; bot_loop = None
 _bot_lock = threading.Lock()   # empêche les appels simultanés start/stop
 
-def start_bot(token, cfg):
+def start_bot(token, cfg, on_status=None):
+    """Démarre le bot dans un thread. Retourne False si une (dé)connexion est déjà en cours.
+
+    on_status(state, message) est appelé (depuis le thread du bot) avec state parmi
+    "on" (connecté), "error" (échec, message explicatif) et "off" (arrêté)."""
     global bot, bot_loop, bot_config
 
     if not _bot_lock.acquire(blocking=False):
         log("[BOT] Déjà en cours de connexion/déconnexion, ignoré.")
-        return
+        return False
 
     bot_config = cfg
 
+    def _status(state, msg=""):
+        if on_status:
+            try: on_status(state, msg)
+            except Exception: pass
+
     class MemedropBot(commands.Bot):
         def __init__(self):
-            intents = discord.Intents.all()
+            # Seul intent privilégié nécessaire : le contenu des messages.
+            # (Intents.all() exigeait aussi « Server Members » et « Presence »
+            #  et la connexion échouait si l'un d'eux n'était pas activé.)
+            intents = discord.Intents.default()
+            intents.message_content = True
             super().__init__(command_prefix="§§", intents=intents)
 
         async def on_ready(self):
             log(f"[BOT] Connecte: {self.user}")
-            log(f"[BOT] Channel: {bot_config.get('channel_id','???')}")
+            ch_id = bot_config.get("channel_id", "").strip()
+            log(f"[BOT] Channel: {ch_id or '???'}")
+            ch = self.get_channel(int(ch_id)) if ch_id.isdigit() else None
+            if ch is None:
+                _status("on", f"Connecté ({self.user}) — salon {ch_id or '?'} introuvable : "
+                              "vérifie l'ID et que le bot a accès au salon")
+            else:
+                _status("on", f"Connecté en tant que {self.user} — #{getattr(ch, 'name', ch_id)}")
 
         async def on_message(self, message):
             ch_id_check = bot_config.get("channel_id", "").strip()
-            if not ch_id_check or str(message.channel.id) == ch_id_check:
+            if ch_id_check and str(message.channel.id) == ch_id_check:
                 cmd = message.content.strip().lower()
                 if cmd == "!skip":
                     skip_to_next_overlay()
@@ -2220,10 +2354,8 @@ def start_bot(token, cfg):
             sent_ts    = message.created_at.timestamp()
             log(f"[BOT] {author}: {msg_text[:60]}")
 
+            # Les <@id> du message sont toujours présents dans message.mentions
             mention_map = {str(u.id): u.display_name.lower() for u in message.mentions}
-            if message.guild:
-                for m in message.guild.members:
-                    mention_map.setdefault(str(m.id), m.display_name.lower())
 
             def _push(payload):
                 payload["sent_timestamp"] = sent_ts
@@ -2353,13 +2485,26 @@ def start_bot(token, cfg):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         bot_loop = loop
+        failed = False
         try:
             bot = MemedropBot()
             loop.run_until_complete(bot.start(token))
         except asyncio.CancelledError:
             pass
+        except discord.LoginFailure:
+            failed = True
+            log("[BOT] Token refusé par Discord")
+            _status("error", "Token invalide : copie-le à nouveau depuis le portail "
+                             "développeur Discord (Bot › Reset Token)")
+        except discord.PrivilegedIntentsRequired:
+            failed = True
+            log("[BOT] Intent « Message Content » non activé")
+            _status("error", "Active « Message Content Intent » dans le portail développeur "
+                             "Discord (onglet Bot › Privileged Gateway Intents)")
         except Exception as e:
+            failed = True
             log(f"[BOT] Erreur run: {e}")
+            _status("error", f"Connexion impossible : {e}")
         finally:
             try:
                 pending = asyncio.all_tasks(loop)
@@ -2375,8 +2520,11 @@ def start_bot(token, cfg):
                 pass
             log("[BOT] Loop ferme proprement.")
             _bot_lock.release()   # ← libéré ici, une fois tout arrêté
+            if not failed:
+                _status("off", "")
 
     threading.Thread(target=run, daemon=True).start()
+    return True
 
 def stop_bot():
     global bot, bot_loop
@@ -2568,6 +2716,8 @@ def _build_memedrop_app_class():
             super().__init__()
             self.config_data = load_config()
             self.bot_running = False
+            self.bot_state   = "off"     # off | connecting | on | error
+            self.bot_msg     = ""
             self.title("FileScreen")
             self.geometry("580x720")
             self.resizable(False, False)
@@ -2619,6 +2769,14 @@ def _build_memedrop_app_class():
             self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
             self._tray_icon = None
             self._start_tray()
+            # Connexion automatique si le token et le salon sont renseignés
+            if (self.config_data.get("auto_connect", True)
+                    and self.config_data.get("token", "").strip()
+                    and self.config_data.get("channel_id", "").strip()):
+                self.after(800, self._toggle_bot)
+            # Lancé avec Windows (--minimized) : directement dans la zone de notification
+            if "--minimized" in sys.argv and self._tray_icon is not None:
+                self.after(50, self.withdraw)
 
         def _start_tray(self):
             try:
@@ -2636,6 +2794,7 @@ def _build_memedrop_app_class():
                     _img = _PILtray.new("RGB", (64, 64), (230, 51, 51))
                 menu = pystray.Menu(
                     pystray.MenuItem("Ouvrir FileScreen", self._show_from_tray, default=True),
+                    pystray.MenuItem("Effacer l'écran", lambda icon=None, item=None: clear_overlay()),
                     pystray.Menu.SEPARATOR,
                     pystray.MenuItem("Quitter", self._quit_app),
                 )
@@ -3101,6 +3260,18 @@ def _build_memedrop_app_class():
                 sw_cv.configure(cursor="hand2")
                 self._swatch_btns[col_hex] = sw_cv
 
+            # ── DÉMARRAGE ──────────────────────────────────────────────────
+            self._section("DÉMARRAGE")
+            card_start = self._card()
+            frozen = bool(_autostart_command())
+            self._sw_winstart = self._switch_row(
+                card_start, "Lancer avec Windows", is_start_with_windows(),
+                "Démarre réduit dans la zone de notification" if frozen
+                else "Disponible dans la version installée",
+                on_change=self._toggle_start_with_windows)
+            if not frozen:
+                self._sw_winstart.configure(state="disabled")
+
             # ── MISES À JOUR ───────────────────────────────────────────────
             self._section("MISES À JOUR")
             card5 = self._card()
@@ -3276,9 +3447,17 @@ def _build_memedrop_app_class():
                 command=self._toggle_bot_from_tab)
             self._btn_toggle.pack(side="right")
 
-            ch = self.config_data.get("channel_id", "") or "Non configuré"
-            tk.Label(card3, text=f"Salon : #{ch}", font=(_FONT, 9),
-                     fg=C_SUB, bg=C_CARD).pack(anchor="w", padx=18, pady=(0, 12))
+            self._lbl_conn_detail = tk.Label(
+                card3, text="", font=(_FONT, 9), fg=C_SUB, bg=C_CARD,
+                justify="left", anchor="w", wraplength=400)
+            self._lbl_conn_detail.pack(fill="x", padx=18, pady=(0, 10))
+            self._divider(card3)
+            self._sw_autoconnect = self._switch_row(
+                card3, "Se connecter au démarrage",
+                self.config_data.get("auto_connect", True),
+                "Connexion automatique au lancement de FileScreen",
+                on_change=self._save_conn_options)
+            self._refresh_conn_status()
 
             # ── Dépendances ───────────────────────────────────────────────
             self._section("DÉPENDANCES")
@@ -3291,6 +3470,12 @@ def _build_memedrop_app_class():
                 tk.Label(card4, text="→  pip install static-ffmpeg",
                          font=(_FONT, 9), fg=C_MUTED, bg=C_CARD
                          ).pack(anchor="w", padx=18, pady=(0, 10))
+            self._divider(card4)
+            log_row = self._row(card4, "Journal", "En cas de problème, il indique ce qui s'est passé")
+            ctk.CTkButton(log_row, text="Ouvrir le journal", width=130, height=30,
+                          fg_color=C_CARD2, hover_color=C_BORD, corner_radius=8,
+                          font=(_FONT, 11), command=_open_log_file).pack(side="right", padx=14)
+            ctk.CTkFrame(self._content, fg_color="transparent", height=14).pack()
 
         def _dep_row(self, parent, name, status, ok):
             row = tk.Frame(parent, bg=C_CARD)
@@ -3304,24 +3489,64 @@ def _build_memedrop_app_class():
                      fg=C_GREEN if ok else C_RED, bg=C_CARD).pack(side="left")
 
         def _save_connection(self):
-            self.config_data["token"]      = self._entry_token.get().strip()
-            self.config_data["channel_id"] = self._entry_channel.get().strip()
-            self.config_data["username"]   = self._entry_username.get().strip()
+            """Enregistre token / salon / pseudo. Retourne False si l'ID du salon est invalide."""
+            token   = self._entry_token.get().strip().strip('"')
+            channel = re.sub(r"\s+", "", self._entry_channel.get())
+            # accepte un lien de salon collé (…/channels/<serveur>/<salon>)
+            m = re.search(r"/channels/\d+/(\d+)", channel)
+            if m:
+                channel = m.group(1)
+            if channel and not channel.isdigit():
+                self._set_conn_detail("L'ID du salon ne doit contenir que des chiffres "
+                                      "(clic droit sur le salon › Copier l'identifiant)", C_RED)
+                return False
+            self.config_data["token"]      = token
+            self.config_data["channel_id"] = channel
+            self.config_data["username"]   = self._entry_username.get().strip().lstrip("@")
             save_config(self.config_data)
             global bot_config
             bot_config.update(self.config_data)
             log("[CONFIG] Connexion sauvegardée")
+            if self.bot_state not in ("on", "connecting"):
+                self._set_conn_detail("Configuration sauvegardée ✓", C_GREEN)
+            return True
+
+        def _save_conn_options(self):
+            if hasattr(self, "_sw_autoconnect"):
+                self.config_data["auto_connect"] = self._sw_autoconnect.get() == 1
+            save_config(self.config_data)
+
+        def _set_conn_detail(self, text, color=None):
+            lbl = getattr(self, "_lbl_conn_detail", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text=text, fg=color or C_SUB)
+            except Exception:
+                pass
 
         def _refresh_conn_status(self):
             """Met à jour tous les widgets liés au statut de connexion."""
-            connected = self.bot_running
-            col = C_GREEN if connected else C_MUTED
+            state     = getattr(self, "bot_state", "off")
+            connected = state in ("on", "connecting")   # bouton = « Déconnecter »
+            col, label = {
+                "on":         (C_GREEN,   "Connecté"),
+                "connecting": ("#f59e0b", "Connexion…"),
+                "error":      (C_RED,     "Erreur"),
+            }.get(state, (C_MUTED, "Déconnecté"))
             # Topbar label
             if hasattr(self, "_lbl_status_top"):
-                try: self._lbl_status_top.configure(
-                    text="  Connecté" if connected else "  Déconnecté",
-                    text_color=col)
+                try: self._lbl_status_top.configure(text=f"  {label}", text_color=col)
                 except Exception: pass
+            # Détail (onglet Connexion)
+            lbl = getattr(self, "_lbl_conn_detail", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    msg = getattr(self, "bot_msg", "")
+                    if not msg:
+                        ch = self.config_data.get("channel_id", "") or "non configuré"
+                        msg = f"Salon : {ch}"
+                    lbl.configure(text=msg, fg=C_RED if state == "error" else C_SUB)
+            except Exception: pass
             # Topbar dot — redraw smooth
             if hasattr(self, "_status_dot"):
                 try:
@@ -3334,9 +3559,7 @@ def _build_memedrop_app_class():
                 except Exception: pass
             # Onglet Connexion — label
             if hasattr(self, "_lbl_conn"):
-                try: self._lbl_conn.configure(
-                    text="  Connecté" if connected else "  Déconnecté",
-                    text_color=col)
+                try: self._lbl_conn.configure(text=f"  {label}", text_color=col)
                 except Exception: pass
             # Onglet Connexion — dot
             if hasattr(self, "_conn_dot_cv"):
@@ -3770,6 +3993,17 @@ def _build_memedrop_app_class():
             bot_config.update(self.config_data)
             log("[CONFIG] Réglages auto-sauvegardés")
 
+        def _toggle_start_with_windows(self):
+            want = self._sw_winstart.get() == 1
+            try:
+                set_start_with_windows(want)
+                self.config_data["start_with_windows"] = want
+                save_config(self.config_data)
+                log(f"[CONFIG] Lancement avec Windows : {'oui' if want else 'non'}")
+            except Exception as e:
+                log(f"[CONFIG] Lancement avec Windows impossible : {e}")
+                (self._sw_winstart.deselect if want else self._sw_winstart.select)()
+
         # ── Mises à jour (onglet Réglages) ────────────────────────────────
         def _default_update_status(self):
             last = _update_state.get("last_check")
@@ -3817,22 +4051,45 @@ def _build_memedrop_app_class():
         def _save(self):
             self._auto_save()
 
+        def _set_bot_state(self, state, msg=""):
+            """state : "off" | "connecting" | "on" | "error" (appelable depuis n'importe quel thread)."""
+            def _apply():
+                self.bot_state   = state
+                self.bot_msg     = msg
+                self.bot_running = state in ("connecting", "on")
+                self._refresh_conn_status()
+            try: self.after(0, _apply)
+            except Exception: pass
+
         def _toggle_bot(self):
             global bot_config
             if not self.bot_running:
                 token = self.config_data.get("token", "").strip()
-                if not token:
-                    self._switch_tab("Connexion"); return
+                if not token or not self.config_data.get("channel_id", "").strip():
+                    self.bot_state, self.bot_msg = "error", "Renseigne le token du bot et l'ID du salon, puis sauvegarde"
+                    if self._active_tab != "Connexion":
+                        self._switch_tab("Connexion")
+                    self._refresh_conn_status()
+                    return
                 bot_config = self.config_data.copy()
-                start_bot(token, self.config_data.copy())
-                self.bot_running = True
+                self.bot_state, self.bot_msg, self.bot_running = "connecting", "Connexion à Discord…", True
+                if not start_bot(token, self.config_data.copy(), on_status=self._set_bot_state):
+                    self.bot_state, self.bot_msg, self.bot_running = "off", "Déconnexion en cours, réessaie dans un instant", False
             else:
-                stop_bot()
-                self.bot_running = False
+                self.bot_state, self.bot_msg, self.bot_running = "off", "", False
+                threading.Thread(target=stop_bot, daemon=True).start()   # ne fige pas l'interface
             if hasattr(self, "_btn_toggle"):
-                self._btn_toggle.configure(state="disabled")
-                self.after(2000, lambda: self._btn_toggle.configure(state="normal"))
+                try:
+                    self._btn_toggle.configure(state="disabled")
+                    self.after(1500, lambda: self._btn_toggle.winfo_exists() and self._btn_toggle.configure(state="normal"))
+                except Exception: pass
             self._refresh_conn_status()
+
+        def _toggle_bot_from_tab(self):
+            """Bouton de l'onglet Connexion : enregistre les champs puis (dé)connecte."""
+            if not self.bot_running and not self._save_connection():
+                return
+            self._toggle_bot()
 
     return MemedropApp
 

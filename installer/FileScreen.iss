@@ -60,6 +60,10 @@ Type: filesandordirs; Name: "{app}\lib"
 Source: "..\dist\FileScreen\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\assets\filescreen.ico"; DestDir: "{app}"; Flags: ignoreversion
 
+[Registry]
+; Option « Lancer avec Windows » : la valeur est retirée à la désinstallation
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "FileScreen"; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallDelete]
 ; ffmpeg téléchargé au premier lancement (static_ffmpeg) — la config utilisateur n'est PAS supprimée
 Type: filesandordirs; Name: "{app}\lib"

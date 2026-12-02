@@ -15,6 +15,10 @@
 - **Son d'annonce** — bip sonore configurable à l'arrivée d'un overlay
 - **Couleur d'accent personnalisable** — interface adaptée à ta charte
 - **Historique des overlays** — les 200 derniers affichages sont conservés
+- **Connexion automatique & lancement avec Windows** — FileScreen peut démarrer avec la session, réduit dans la zone de notification, et se connecter tout seul au bot
+- **Statut de connexion fiable** — en cas de problème (token invalide, intent manquant, salon introuvable), l'onglet Connexion explique quoi corriger
+- **Vidéos fluides** — lecture synchronisée avec le son, jouées en entier jusqu'à 60 s (3 min avec `!long`, 1 s avec `!flash`)
+- **Journal** — `%APPDATA%\FileScreen\filescreen.log`, accessible depuis l'onglet Connexion
 - **Auto-update** — recherche des mises à jour au démarrage, toutes les 6 h et à la demande (bouton dans Réglages) ; le token du bot et l'ID du salon sont conservés
 
 ---
@@ -55,7 +59,10 @@ https://tenor.com/view/... @alice !spin #grand #miroir
    - l'**ID du salon** à écouter
    - ton **pseudo** (pour le ciblage `@pseudo`)
 
-> Le bot Discord doit avoir les permissions **Lire les messages** et **Lire l'historique** sur le salon configuré.
+> Le bot Discord doit avoir les permissions **Voir le salon** et **Lire l'historique des messages** sur le salon configuré.
+> Dans le [portail développeur Discord](https://discord.com/developers/applications), onglet **Bot**, active **Message Content Intent** (les autres intents privilégiés ne sont pas nécessaires).
+>
+> Astuce : pour l'ID du salon, active le mode développeur de Discord puis clic droit sur le salon › **Copier l'identifiant** (un lien de salon collé est aussi accepté).
 
 ---
 
