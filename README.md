@@ -8,13 +8,14 @@
 
 - **Overlay en temps réel** — un bot Discord écoute un salon et affiche le média sur l'écran de l'hôte
 - **Images & vidéos** — lecture via ffmpeg embarqué (pas d'installation séparée requise)
+- **Tous les GIF Discord** — pièces jointes, GIF du sélecteur Discord (Tenor), Giphy, liens directs, GIF au format vidéo (gifv/mp4, Imgur…), stickers animés, emojis animés envoyés seuls, WebP/PNG animés. Toutes les commandes (`@pseudo`, animations, `#modif`, `!long`…) s'appliquent aussi aux GIF, qui sont joués au moins une fois en entier
 - **Animations d'entrée** — chute, spin, glitch, tremble, zoom, yeet, fondu, flou
 - **Modificateurs visuels** — grand, petit, retourne, miroir, noir & blanc
 - **Ciblage par pseudo** — un overlay peut ne s'afficher que pour un utilisateur précis (`@pseudo`)
 - **Son d'annonce** — bip sonore configurable à l'arrivée d'un overlay
 - **Couleur d'accent personnalisable** — interface adaptée à ta charte
 - **Historique des overlays** — les 200 derniers affichages sont conservés
-- **Auto-update** — si une nouvelle version est publiée sur GitHub, une pop-up propose la mise à jour et installe automatiquement
+- **Auto-update** — recherche des mises à jour au démarrage, toutes les 6 h et à la demande (bouton dans Réglages) ; le token du bot et l'ID du salon sont conservés
 
 ---
 
@@ -40,6 +41,7 @@ Les commandes s'écrivent directement dans le message Discord, avec le lien ou t
 https://exemple.com/image.png @alice !chute #grand
 Une blague en texte @bob !glitch
 https://exemple.com/clip.mp4 !muet !long
+https://tenor.com/view/... @alice !spin #grand #miroir
 ```
 
 ---
@@ -59,7 +61,11 @@ https://exemple.com/clip.mp4 !muet !long
 
 ## Mise à jour
 
-FileScreen vérifie automatiquement au démarrage si une nouvelle version est disponible. Si c'est le cas, une pop-up s'affiche. Clique sur **Mettre à jour** : l'installeur est téléchargé et lancé, puis l'app se ferme et se réinstalle toute seule.
+FileScreen vérifie automatiquement si une nouvelle version est disponible : au démarrage, puis toutes les 6 heures (désactivable dans **Réglages › Mises à jour**). Si c'est le cas, une pop-up s'affiche avec les notes de version. Clique sur **Mettre à jour** : l'installeur est téléchargé et lancé, puis l'app se ferme et se réinstalle toute seule.
+
+Tu peux aussi lancer une recherche à tout moment avec le bouton **Rechercher des mises à jour** dans **Réglages › Mises à jour**.
+
+**Tes réglages sont conservés** : la configuration (token du bot, ID du salon, pseudo…) est enregistrée hors du dossier d'installation, dans `%USERPROFILE%\filescreen_config.json`, avec une copie de secours dans `%APPDATA%\FileScreen\config_backup.json`. Elle est sauvegardée juste avant le lancement de l'installeur, et si le fichier principal est supprimé, vidé ou corrompu, FileScreen la restaure automatiquement depuis la copie.
 
 Tu peux aussi télécharger manuellement le dernier installeur sur la page [Releases](../../releases).
 

@@ -1,5 +1,5 @@
 """
-FileScreen v2.3.0
+FileScreen v2.4.0
 - Bot Discord -> overlay image/video/texte en temps reel
 - Son video via ffmpeg embarque (static-ffmpeg)
 - Barre de progression correcte pour images et videos
@@ -8,10 +8,14 @@ FileScreen v2.3.0
 - v2.1: cache images LRU, session requests persistante, pool threads, optimisations memoire
 - v2.2: commandes avancees (@pseudo, !anim, #modif, !option), nouveau logo
 - v2.3: syntaxe simplifiee (!chute au lieu de ![chute]), couleur d'accent personnalisable, UI amelioree, auto-update : verification au demarrage, pop-up si MàJ dispo, telechargement + relance installeur
+- v2.4: tous les GIF Discord (Tenor sans cle API, Giphy, gifv/mp4, stickers, emojis animes,
+  WebP/APNG animes), commandes appliquees aux GIF, frames GIF correctes + preparation parallele,
+  recherche de MaJ manuelle (Reglages) + toutes les 6 h, config sauvegardee/restauree (token + salon),
+  la file d'attente ne se bloque plus sur un message ignore
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.3.0"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.4.0"   # ← à incrémenter à chaque release publiée sur GitHub
 # URL de l'API GitHub Releases
 _GITHUB_API_URL = "https://api.github.com/repos/MaximeMarechal22/FileScreen/releases/latest"
 
@@ -184,22 +188,77 @@ def _load_heavy_libs():
 threading.Thread(target=_load_heavy_libs, daemon=True).start()
 
 # ── config ─────────────────────────────────────────────────────────────────
-CONFIG_FILE = os.path.join(os.path.expanduser("~"), "filescreen_config.json")
+# Le fichier de config est stocké HORS du dossier d'installation : une mise à
+# jour (ou une réinstallation) ne le touche jamais. Une copie de secours est
+# gardée dans %APPDATA%\FileScreen pour récupérer le token / l'ID du salon si le
+# fichier principal est supprimé, vidé ou corrompu.
+_APPDATA_DIR       = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FileScreen")
+CONFIG_FILE        = os.path.join(os.path.expanduser("~"), "filescreen_config.json")
+CONFIG_BACKUP_FILE = os.path.join(_APPDATA_DIR, "config_backup.json")
 DEFAULT_CONFIG = {
     "token": "", "channel_id": "", "username": "",
     "volume": 50, "announce_sound": True, "display_duration": 8,
     "random_position": False, "position": "haut", "show_text": True,
     "accent_color": "#e63333",
+    "auto_update_check": True,
 }
+# Clés « précieuses » : jamais écrasées par une valeur vide venue d'un fichier abîmé
+_PRECIOUS_KEYS = ("token", "channel_id", "username")
+_config_lock = threading.Lock()
+
+def _read_json_file(path):
+    """Lit un fichier JSON (dict). Retourne None s'il est absent ou illisible."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        print(f"[CONFIG] Fichier illisible ({path}) : {e}")
+        return None
+
+def _write_json_atomic(path, data):
+    """Écrit via un fichier temporaire puis remplace : jamais de fichier à moitié écrit."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            d = json.load(f); cfg = DEFAULT_CONFIG.copy(); cfg.update(d); return cfg
-    return DEFAULT_CONFIG.copy()
+    cfg    = DEFAULT_CONFIG.copy()
+    main   = _read_json_file(CONFIG_FILE)
+    backup = _read_json_file(CONFIG_BACKUP_FILE)
+
+    if main is not None:
+        cfg.update(main)
+    elif backup is not None:
+        cfg.update(backup)
+        print("[CONFIG] Config principale absente/illisible : restaurée depuis la sauvegarde")
+
+    # Récupère token / salon / pseudo depuis la sauvegarde s'ils ont disparu
+    restored = False
+    if backup:
+        for k in _PRECIOUS_KEYS:
+            if not str(cfg.get(k, "")).strip() and str(backup.get(k, "")).strip():
+                cfg[k] = backup[k]
+                restored = True
+    if restored or (main is None and backup is not None):
+        try: save_config(cfg)
+        except Exception as e: print(f"[CONFIG] Réécriture impossible : {e}")
+    return cfg
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w") as f: json.dump(cfg, f, indent=2)
+    data = dict(cfg)
+    with _config_lock:
+        _write_json_atomic(CONFIG_FILE, data)
+        try:
+            _write_json_atomic(CONFIG_BACKUP_FILE, data)
+        except Exception as e:
+            print(f"[CONFIG] Sauvegarde de secours impossible : {e}")
 
 # ── logs ───────────────────────────────────────────────────────────────────
 _log_callback = None
@@ -213,137 +272,260 @@ def log(msg):
         except Exception: pass
 
 # ── auto-update ───────────────────────────────────────────────────────────
+_GITHUB_RELEASES_PAGE   = "https://github.com/MaximeMarechal22/FileScreen/releases/latest"
+UPDATE_CHECK_INTERVAL_S = 6 * 3600     # vérification périodique : toutes les 6 h
+_update_state = {
+    "checking":   False,   # une vérification est en cours
+    "popup_open": False,   # une pop-up de MàJ est déjà affichée
+    "dismissed":  None,    # version refusée ("Plus tard") : pas de re-pop-up auto
+    "last_check": None,    # datetime de la dernière vérification réussie
+    "latest":     None,    # dict de la dernière release trouvée
+}
 
 def _version_tuple(v):
-    """Convertit '2.4.0' en (2, 4, 0) pour comparaison."""
+    """Convertit 'v2.4.0' / '2.4' / '2.4.0-beta' en tuple comparable (2, 4, 0)."""
     try:
-        return tuple(int(x) for x in v.strip().lstrip("v").split("."))
+        core = str(v).strip().lstrip("vV").split("-")[0].split("+")[0]
+        parts = [int(x) for x in re.findall(r"\d+", core)][:4]
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
     except Exception:
-        return (0,)
+        return (0, 0, 0)
 
-def check_for_update(root_window):
-    """Vérifie silencieusement (thread) si une MàJ est disponible sur GitHub.
-    Affiche une pop-up CTk sur le thread principal si c'est le cas."""
+def _fetch_latest_release():
+    """Interroge l'API GitHub. Retourne un dict décrivant la dernière release."""
+    import urllib.request as _ur
+    req = _ur.Request(_GITHUB_API_URL, headers={
+        "User-Agent": f"FileScreen-Updater/{APP_VERSION}",
+        "Accept":     "application/vnd.github+json",
+    })
+    with _ur.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read().decode("utf-8"))
+
+    installer_url, installer_size = None, 0
+    for asset in data.get("assets", []):
+        if asset.get("name", "").lower().endswith(".exe"):
+            installer_url  = asset.get("browser_download_url")
+            installer_size = int(asset.get("size") or 0)
+            break
+    return {
+        "version":        data.get("tag_name", "").strip().lstrip("vV"),
+        "installer_url":  installer_url,
+        "installer_size": installer_size,
+        "notes":          (data.get("body") or "").strip(),
+        "page":           data.get("html_url") or _GITHUB_RELEASES_PAGE,
+    }
+
+def check_for_update(root_window, manual=False, on_result=None):
+    """Recherche une mise à jour dans un thread.
+
+    manual=False : silencieux ; pop-up uniquement si une version plus récente
+                   existe et n'a pas été refusée pendant cette session.
+    manual=True  : pop-up dès qu'une MàJ existe (même refusée avant).
+    on_result(status, info) est appelé sur le thread Tk avec status parmi
+    "update", "uptodate", "error", "busy".
+    """
+    def _deliver(status, info):
+        def _ui():
+            if on_result:
+                try: on_result(status, info)
+                except Exception: pass
+            if status == "update":
+                ver = info.get("version")
+                if manual or _update_state["dismissed"] != ver:
+                    _show_update_popup(root_window, info)
+        try: root_window.after(0, _ui)
+        except Exception: pass
+
+    if _update_state["checking"]:
+        _deliver("busy", {})
+        return
+    _update_state["checking"] = True
+
     def _check():
+        status, info = "error", {}
         try:
-            import urllib.request as _ur, json as _json
-            req = _ur.Request(_GITHUB_API_URL,
-                              headers={"User-Agent": "FileScreen-Updater"})
-            with _ur.urlopen(req, timeout=6) as r:
-                data = _json.loads(r.read())
-
-            latest_tag = data.get("tag_name", "").lstrip("v")
-            if not latest_tag:
-                return
-
-            # Cherche un asset .exe (l'installeur)
-            installer_url = None
-            for asset in data.get("assets", []):
-                if asset.get("name", "").lower().endswith(".exe"):
-                    installer_url = asset["browser_download_url"]
-                    break
-
-            if (_version_tuple(latest_tag) > _version_tuple(APP_VERSION)
-                    and installer_url):
-                root_window.after(
-                    0, lambda: _show_update_popup(root_window, latest_tag, installer_url)
-                )
+            info = _fetch_latest_release()
+            if not info["version"]:
+                raise ValueError("aucune release publiée")
+            _update_state["last_check"] = datetime.now()
+            _update_state["latest"]     = info
+            if _version_tuple(info["version"]) > _version_tuple(APP_VERSION):
+                status = "update"
+                log(f"[UPDATE] Nouvelle version disponible : {info['version']}")
+            else:
+                status = "uptodate"
+                log(f"[UPDATE] FileScreen est à jour ({APP_VERSION})")
         except Exception as e:
+            info = {"error": str(e)}
             log(f"[UPDATE] Vérification échouée : {e}")
+        finally:
+            _update_state["checking"] = False
+        _deliver(status, info)
 
     threading.Thread(target=_check, daemon=True).start()
 
+def schedule_update_checks(app):
+    """Vérifie 3 s après le démarrage, puis toutes les UPDATE_CHECK_INTERVAL_S."""
+    def _tick():
+        try:
+            if not app.winfo_exists():
+                return
+        except Exception:
+            return
+        if getattr(app, "config_data", {}).get("auto_update_check", True):
+            check_for_update(app, manual=False,
+                             on_result=getattr(app, "_on_update_result", None))
+        app.after(UPDATE_CHECK_INTERVAL_S * 1000, _tick)
+    app.after(3000, _tick)
 
-def _show_update_popup(root, new_version, download_url):
+def _save_app_config(root):
+    """Sauvegarde la config de l'app (token, salon…) avant de la fermer."""
+    cfg = getattr(root, "config_data", None)
+    if cfg:
+        try:
+            save_config(cfg)
+            log("[UPDATE] Configuration sauvegardée (token et salon conservés)")
+        except Exception as e:
+            log(f"[UPDATE] Sauvegarde config impossible : {e}")
+
+def _show_update_popup(root, info):
     """Pop-up customtkinter proposant la MàJ."""
+    if _update_state["popup_open"]:
+        return
     try:
         import customtkinter as _ctk_up
     except ImportError:
         return
+    import webbrowser
 
+    new_version = info.get("version", "?")
+    notes       = info.get("notes", "")
+    accent      = globals().get("C_RED", "#e63333")
+    accent_h    = globals().get("C_RED_H", accent)
+
+    _update_state["popup_open"] = True
     popup = _ctk_up.CTkToplevel(root)
     popup.title("Mise à jour disponible")
-    popup.geometry("420x190")
+    popup.geometry("440x360" if notes else "440x210")
     popup.resizable(False, False)
-    popup.grab_set()
+    popup.attributes("-topmost", True)
     popup.lift()
-    popup.focus_force()
+    popup.after(150, lambda: (popup.grab_set(), popup.focus_force()) if popup.winfo_exists() else None)
+
+    def _close(dismiss=False):
+        if dismiss:
+            _update_state["dismissed"] = new_version
+        _update_state["popup_open"] = False
+        try: popup.grab_release()
+        except Exception: pass
+        try: popup.destroy()
+        except Exception: pass
+    popup.protocol("WM_DELETE_WINDOW", lambda: _close(dismiss=True))
 
     _ctk_up.CTkLabel(
-        popup,
-        text=f"🎉  FileScreen {new_version} est disponible !",
+        popup, text=f"🎉  FileScreen {new_version} est disponible !",
         font=_ctk_up.CTkFont(size=15, weight="bold"),
-    ).pack(pady=(26, 4))
-
+    ).pack(pady=(22, 4))
     _ctk_up.CTkLabel(
-        popup,
-        text=f"Version installée : {APP_VERSION}",
-        text_color="gray",
+        popup, text=f"Version installée : {APP_VERSION}", text_color="gray",
     ).pack()
 
+    if notes:
+        box = _ctk_up.CTkTextbox(popup, width=390, height=130, wrap="word",
+                                 font=_ctk_up.CTkFont(size=11))
+        box.insert("1.0", notes[:4000])
+        box.configure(state="disabled")
+        box.pack(pady=(10, 0))
+
+    hint = ("L'installeur sera téléchargé puis lancé automatiquement.\n"
+            "Ton token, l'ID du salon et tes réglages sont conservés.")
+    if not info.get("installer_url"):
+        hint = "Aucun installeur .exe dans cette release :\nla page de téléchargement va s'ouvrir."
     _ctk_up.CTkLabel(
-        popup,
-        text="L'installeur sera téléchargé puis lancé automatiquement.",
-        text_color="gray",
-        font=_ctk_up.CTkFont(size=11),
-    ).pack(pady=(2, 0))
+        popup, text=hint, text_color="gray", font=_ctk_up.CTkFont(size=11),
+    ).pack(pady=(8, 0))
 
     def do_update():
-        popup.destroy()
-        _download_and_run_installer(root, download_url, new_version)
+        _close()
+        if info.get("installer_url"):
+            _download_and_run_installer(root, info)
+        else:
+            webbrowser.open(info.get("page") or _GITHUB_RELEASES_PAGE)
 
     btn_frame = _ctk_up.CTkFrame(popup, fg_color="transparent")
-    btn_frame.pack(pady=18)
-    _ctk_up.CTkButton(btn_frame, text="Mettre à jour",
-                      command=do_update).pack(side="left", padx=10)
-    _ctk_up.CTkButton(btn_frame, text="Plus tard",
-                      fg_color="gray40",
-                      hover_color="gray30",
-                      command=popup.destroy).pack(side="left", padx=10)
+    btn_frame.pack(pady=14)
+    _ctk_up.CTkButton(btn_frame, text="Mettre à jour", fg_color=accent,
+                      hover_color=accent_h, command=do_update).pack(side="left", padx=10)
+    _ctk_up.CTkButton(btn_frame, text="Plus tard", fg_color="gray40", hover_color="gray30",
+                      command=lambda: _close(dismiss=True)).pack(side="left", padx=10)
 
 
-def _download_and_run_installer(root, url, version):
-    """Télécharge l'installeur avec une barre de progression, le lance, puis ferme l'app."""
+def _download_and_run_installer(root, info):
+    """Télécharge l'installeur avec une barre de progression, le lance, puis ferme l'app.
+    La config (token, salon…) est sauvegardée AVANT le lancement de l'installeur."""
     try:
         import customtkinter as _ctk_dl
     except ImportError:
         return
+    import webbrowser
+
+    url      = info["installer_url"]
+    version  = info.get("version", "")
+    expected = int(info.get("installer_size") or 0)
+    accent   = globals().get("C_RED", "#e63333")
 
     prog_win = _ctk_dl.CTkToplevel(root)
-    prog_win.title("Téléchargement…")
-    prog_win.geometry("380x130")
+    prog_win.title("Mise à jour de FileScreen")
+    prog_win.geometry("400x170")
     prog_win.resizable(False, False)
-    prog_win.grab_set()
+    prog_win.attributes("-topmost", True)
     prog_win.lift()
 
-    lbl = _ctk_dl.CTkLabel(
-        prog_win,
-        text=f"Téléchargement de FileScreen {version}…",
-        font=_ctk_dl.CTkFont(size=13),
-    )
+    lbl = _ctk_dl.CTkLabel(prog_win, text=f"Téléchargement de FileScreen {version}…",
+                           font=_ctk_dl.CTkFont(size=13))
     lbl.pack(pady=(22, 8))
-
-    bar = _ctk_dl.CTkProgressBar(prog_win, width=320)
+    bar = _ctk_dl.CTkProgressBar(prog_win, width=330, progress_color=accent)
     bar.set(0)
     bar.pack()
+    pct = _ctk_dl.CTkLabel(prog_win, text="0 %", text_color="gray",
+                           font=_ctk_dl.CTkFont(size=11))
+    pct.pack(pady=(4, 0))
+    btn_row = _ctk_dl.CTkFrame(prog_win, fg_color="transparent")
+    btn_row.pack(pady=8)
 
-    def _set_label(txt):
+    def _ui(fn, *a):
+        try: prog_win.after(0, fn, *a)
+        except Exception: pass
+
+    def _progress(frac):
         try:
-            lbl.configure(text=txt)
-        except Exception:
-            pass
+            bar.set(frac); pct.configure(text=f"{int(frac * 100)} %")
+        except Exception: pass
+
+    def _fail(msg):
+        try:
+            lbl.configure(text=msg)
+            pct.configure(text="Tu peux aussi la télécharger à la main.")
+            _ctk_dl.CTkButton(btn_row, text="Ouvrir la page", width=130, fg_color=accent,
+                              command=lambda: webbrowser.open(info.get("page") or _GITHUB_RELEASES_PAGE)
+                              ).pack(side="left", padx=6)
+            _ctk_dl.CTkButton(btn_row, text="Fermer", width=100, fg_color="gray40",
+                              hover_color="gray30", command=prog_win.destroy
+                              ).pack(side="left", padx=6)
+        except Exception: pass
 
     def _dl():
+        dest = os.path.join(tempfile.gettempdir(), f"FileScreen_Setup_{version}.exe")
+        part = dest + ".part"
         try:
             import urllib.request as _ur
-            dest = os.path.join(
-                tempfile.gettempdir(), f"FileScreen_Setup_{version}.exe"
-            )
-            req = _ur.Request(url, headers={"User-Agent": "FileScreen-Updater"})
-            with _ur.urlopen(req) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
+            req = _ur.Request(url, headers={"User-Agent": f"FileScreen-Updater/{APP_VERSION}"})
+            with _ur.urlopen(req, timeout=30) as resp:
+                total = int(resp.headers.get("Content-Length") or 0) or expected
                 downloaded = 0
-                with open(dest, "wb") as f:
+                with open(part, "wb") as f:
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
@@ -351,20 +533,34 @@ def _download_and_run_installer(root, url, version):
                         f.write(chunk)
                         downloaded += len(chunk)
                         if total:
-                            prog_win.after(0, bar.set, downloaded / total)
-
-            prog_win.after(0, lambda: _launch(dest))
+                            _ui(_progress, min(1.0, downloaded / total))
+            if expected and downloaded != expected:
+                raise IOError(f"taille inattendue ({downloaded} / {expected} octets)")
+            os.replace(part, dest)
+            _ui(_launch, dest)
         except Exception as e:
             log(f"[UPDATE] Échec téléchargement : {e}")
-            prog_win.after(0, lambda: _set_label("Erreur lors du téléchargement."))
+            try: os.remove(part)
+            except Exception: pass
+            _ui(_fail, "Erreur lors du téléchargement de la mise à jour.")
 
     def _launch(installer_path):
+        # 1) Sauvegarde de la config (token + ID salon) AVANT de lancer l'installeur
+        _save_app_config(root)
+        # 2) Lancement via ShellExecute : gère l'élévation UAC si l'installeur la demande
         try:
-            prog_win.destroy()
-        except Exception:
-            pass
-        subprocess.Popen([installer_path], shell=True)
-        root.after(600, root.destroy)   # ferme FileScreen proprement
+            os.startfile(installer_path)
+        except Exception as e:
+            log(f"[UPDATE] Lancement installeur impossible : {e}")
+            _fail("Impossible de lancer l'installeur.")
+            return
+        try: prog_win.destroy()
+        except Exception: pass
+        # 3) Fermeture propre de FileScreen pour libérer les fichiers à remplacer
+        try: stop_bot()
+        except Exception: pass
+        quit_fn = getattr(root, "_quit_app", None)
+        root.after(600, quit_fn if callable(quit_fn) else root.destroy)
 
     threading.Thread(target=_dl, daemon=True).start()
 
@@ -1096,8 +1292,121 @@ def _anim_yeet(win, cv, img_id, x_final, y_final, cw, ch, sw, sh, on_done=None):
 #  PRÉPARATION + AFFICHAGE OVERLAY
 # ══════════════════════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  GIF / IMAGES ANIMÉES
+# ══════════════════════════════════════════════════════════════════════════════
+_GIF_MAX_FRAMES        = 400    # au-delà, sous-échantillonnage (mémoire)
+_GIF_MAX_LOOP_S        = 30     # durée max imposée par la lecture complète d'un GIF
+_GIF_GRAND_MAX_UPSCALE = 3.0    # #grand peut agrandir un petit GIF jusqu'à x3
+_GIF_BLUR_S            = 0.6    # durée du défloutage de !flou sur un GIF
+_GIF_PIXEL_BUDGET      = 60_000_000   # frames x pixels max (~180 Mo en RGB)
+
+def _fetch_media_bytes(sess, url, timeout=15):
+    """Télécharge (ou lit depuis le cache LRU) le contenu d'une image / d'un GIF."""
+    cached = _cache_get(url)
+    if cached is not None:
+        return cached
+    r = sess.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (FileScreen)"})
+    r.raise_for_status()
+    data = r.content
+    _cache_put(url, data)
+    return data
+
+def _is_animated_image(raw):
+    """True si le fichier (GIF, WebP, PNG…) contient plusieurs frames."""
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            return bool(getattr(im, "is_animated", False)) and getattr(im, "n_frames", 1) > 1
+    except Exception:
+        return False
+
+# [PERF] préparation des frames en parallèle (Pillow libère le GIL sur resize/paste)
+_gif_work_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=min(6, max(2, (os.cpu_count() or 4) - 1)), thread_name_prefix="gif_fr")
+
+def _resize_frame(frm, size):
+    if frm.size == size:
+        return frm
+    if size[0] > frm.width:   # agrandissement : bicubique, bien plus rapide que LANCZOS
+        return frm.resize(size, Image.BICUBIC)
+    return frm.resize(size, Image.LANCZOS, reducing_gap=2.0)
+
+def _iter_image_frames(pil_img):
+    """Frames d'un GIF / WebP animé / APNG : yield (frame RGBA ou None, délai ms).
+
+    Pillow compose lui-même les frames partielles (offset + disposal) : chaque
+    seek() donne l'image COMPLÈTE. Les très longs GIF sont sous-échantillonnés :
+    une frame sautée est renvoyée à None et son délai s'ajoute à la précédente,
+    pour que la durée totale de lecture reste exacte."""
+    n = max(1, getattr(pil_img, "n_frames", 1))
+    step = max(1, -(-n // _GIF_MAX_FRAMES))   # ceil(n / max)
+    for i in range(n):
+        try:
+            pil_img.seek(i)
+        except EOFError:
+            break
+        try:
+            d = int(pil_img.info.get("duration") or 0)
+        except Exception:
+            d = 0
+        if d <= 10:
+            d = 100          # même règle que les navigateurs pour les délais nuls
+        yield (pil_img.convert("RGBA") if i % step == 0 else None), d
+
+def _iter_video_frames(cap, fps, n_max, size):
+    """Frames d'une vidéo « GIF » (gifv mp4 de Discord/Imgur/Tenor…) via OpenCV,
+    déjà redimensionnées : yield (frame RGBA ou None, délai ms)."""
+    step = max(1, -(-n_max // _GIF_MAX_FRAMES))
+    d = 1000.0 / fps
+    for i in range(n_max):
+        if i % step:
+            if not cap.grab():
+                break
+            yield None, d
+            continue
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            break
+        if (bgr.shape[1], bgr.shape[0]) != size:
+            interp = cv2.INTER_AREA if size[0] < bgr.shape[1] else cv2.INTER_CUBIC
+            bgr = cv2.resize(bgr, size, interpolation=interp)
+        yield Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).convert("RGBA"), d
+
+def _apply_frame_modifiers(frame, modifiers):
+    """#retourne / #miroir / #nb sur une frame RGBA (la transparence est conservée)."""
+    if "retourne" in modifiers:
+        frame = frame.transpose(Image.FLIP_TOP_BOTTOM)
+    if "miroir" in modifiers:
+        frame = frame.transpose(Image.FLIP_LEFT_RIGHT)
+    if "nb" in modifiers:
+        alpha = frame.getchannel("A")
+        frame = frame.convert("L").convert("RGBA")
+        frame.putalpha(alpha)
+    return frame
+
+
 def _prepare_and_show(app_root, content, config, _done_cb=None):
-    """Prépare et affiche un overlay. _done_cb est appelé quand l'overlay
+    """Prépare et affiche un overlay, puis libère la file d'attente.
+    Garantit que _done_cb est appelé exactement une fois, y compris quand le
+    message est ignoré (ciblage @pseudo, média illisible…) : sinon la file
+    restait bloquée et plus aucun overlay ne s'affichait."""
+    state = {"done": False}
+    def _done_once():
+        if state["done"]: return
+        state["done"] = True
+        if _done_cb:
+            try: _done_cb()
+            except Exception: pass
+    shown = False
+    try:
+        shown = _prepare_and_show_inner(app_root, content, config, _done_once)
+    finally:
+        if not shown:
+            _done_once()
+
+def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
+    """Retourne True quand un overlay a été programmé (il signalera sa fin lui-même).
+    Prépare et affiche un overlay. _done_cb est appelé quand l'overlay
     est terminé (barre vide ou yeet fini), pour débloquer la queue."""
     def _signal_done():
         if _done_cb:
@@ -1143,11 +1452,20 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
 
         sess = _get_session()
 
+        # ── Image ou GIF ? On décide d'après le contenu réel du fichier :
+        # un .gif peut être statique, une « image » peut être animée (WebP/PNG animé).
+        raw = None
+        if msg_type in ("image", "gif") and img_url:
+            raw = _fetch_media_bytes(sess, img_url)
+            animated = _is_animated_image(raw)
+            if animated and msg_type == "image":
+                log("[OVERLAY] Image animée détectée -> lecture comme GIF")
+            elif not animated and msg_type == "gif":
+                log("[OVERLAY] GIF statique détecté -> affichage comme image")
+            msg_type = "gif" if animated else "image"
+
         # ── IMAGE ──────────────────────────────────────────────────────────
         if msg_type == "image" and img_url:
-            cached = _cache_get(img_url)
-            raw = cached if cached else sess.get(img_url, timeout=8).content
-            if not cached: _cache_put(img_url, raw)
 
             src = Image.open(io.BytesIO(raw)).convert("RGB")
 
@@ -1245,183 +1563,125 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                     log(f"[OVERLAY] Image {cw}x{ch} anim={anim} mods={mods}")
                 except Exception as e:
                     log(f"[OVERLAY] Image UI error: {e}")
+                    _signal_done()
             app_root.after(0, _show_image)
+            return True
 
-        # ── GIF ────────────────────────────────────────────────────────────
-        elif msg_type == "gif" and img_url:
-            cached = _cache_get(img_url)
-            raw = cached if cached else sess.get(img_url, timeout=12).content
-            if not cached: _cache_put(img_url, raw)
-
+        # ── GIF / IMAGE ANIMÉE (GIF, WebP, APNG) ou VIDÉO-GIF (gifv .mp4) ──
+        elif msg_type in ("gif", "gifv") and (img_url or vid_url):
+            cap = None; tmp_vid = None
             try:
-                gif_pil = Image.open(io.BytesIO(raw))
-            except Exception as e:
-                log(f"[OVERLAY] GIF ouverture impossible: {e}"); return
-
-            # Vérifier que c'est bien un GIF animé
-            fmt = getattr(gif_pil, "format", "").upper()
-            # Pillow expose n_frames directement pour les GIFs
-            n_frames = getattr(gif_pil, "n_frames", 1)
-            # Si n_frames == 1 et format pas GIF → image statique déguisée
-            # Mais on ne bascule en statique QUE si on est sûr que c'est pas animé
-            is_animated = (n_frames > 1)
-
-            if not is_animated:
-                # Fallback : traiter comme image statique
-                log(f"[OVERLAY] GIF statique détecté ({fmt}, {n_frames} frames), bascule image")
-                src = gif_pil.convert("RGB")
-                if "grand" in modifiers:
-                    src.thumbnail((int(sw*0.80), int(sh*0.80)), Image.LANCZOS)
-                elif "petit" in modifiers:
-                    src.thumbnail((180, 180), Image.LANCZOS)
+                if msg_type == "gif":
+                    try:
+                        gif_pil = Image.open(io.BytesIO(raw))
+                    except Exception as e:
+                        log(f"[OVERLAY] GIF ouverture impossible: {e}"); return
+                    gw, gh = gif_pil.size
+                    n_src = max(1, getattr(gif_pil, "n_frames", 1))
                 else:
-                    src.thumbnail((600, 500), Image.LANCZOS)
-                iw, ih = src.size
-                CW_FB = iw; CH_FB = ih + BAR_H
-                src_r = _round_corners(src.convert("RGBA"), radius=16)
-                fb_img = Image.new("RGBA", (CW_FB, CH_FB), (255, 0, 255, 255))
-                fb_img.alpha_composite(src_r, (0,0))
+                    if not _CV2_OK:
+                        log("[OVERLAY] GIF vidéo : opencv indisponible"); return
+                    raw_v = _fetch_media_bytes(sess, vid_url, timeout=25)
+                    fd, tmp_vid = tempfile.mkstemp(suffix=".mp4")
+                    with os.fdopen(fd, "wb") as fv:
+                        fv.write(raw_v)
+                    cap = cv2.VideoCapture(tmp_vid)
+                    if not cap.isOpened():
+                        log("[OVERLAY] GIF vidéo illisible"); return
+                    gw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    gh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+                    if not (1 <= fps <= 120):
+                        fps = 25.0
+                    n_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) or int(fps * 10)
+                    n_src = max(1, min(n_src, int(fps * _GIF_MAX_LOOP_S)))
+                    if gw <= 0 or gh <= 0:
+                        log("[OVERLAY] GIF vidéo sans dimensions"); return
+
+                # Taille cible (#grand autorise l'agrandissement des petits GIF Tenor/Giphy)
+                if "grand" in modifiers:
+                    max_w, max_h, up = int(sw * 0.80), int(sh * 0.80), _GIF_GRAND_MAX_UPSCALE
+                elif "petit" in modifiers:
+                    max_w, max_h, up = 180, 180, 1.0
+                else:
+                    max_w, max_h, up = 600, 500, 1.0
+                scale = min(max_w / max(gw, 1), max_h / max(gh, 1), up)
+                # Budget mémoire : nb_frames x largeur x hauteur plafonné (les longs GIF
+                # agrandis avec #grand pouvaient dépasser 500 Mo de RAM)
+                n_est = min(n_src, _GIF_MAX_FRAMES)
+                budget_scale = (_GIF_PIXEL_BUDGET / max(1, n_est * gw * gh)) ** 0.5
+                scale = min(scale, max(budget_scale, min(scale, 1.0) * 0.5))
+                new_w = max(1, int(gw * scale)); new_h = max(1, int(gh * scale))
+
+                # Calque commun à toutes les frames : légende + badge auteur
+                CW_G = new_w; CH_G = new_h + BAR_H
+                layer = Image.new("RGBA", (CW_G, CH_G), (0, 0, 0, 0))
+                if clean_text:
+                    fs_g = max(16, new_w // 13); font_g = _load_font(fs_g)
+                    d_l = ImageDraw.Draw(layer)
+                    lines_g = _wrap_text(clean_text, new_w, font_g, d_l, fs_g)
+                    _draw_caption(d_l, lines_g, font_g, fs_g, new_w, new_h, BAR_H)
                 if author:
                     try:
-                        b = _build_author_badge(author, content.get("avatar_url",""), CW_FB)
-                        fb_img.alpha_composite(b, (8, 8))
+                        badge_gif = _build_author_badge(author, content.get("avatar_url", ""), new_w)
+                        layer.alpha_composite(badge_gif, (8, 8))
+                    except Exception as _be:
+                        log(f"[BADGE] {_be}")
+                has_layer = layer.getbbox() is not None
+                layer_rgb = layer.convert("RGB"); layer_a = layer.getchannel("A")
+
+                # [PERF] masque des coins arrondis calculé une seule fois ;
+                # chaque frame = un seul collage masqué sur le fond chroma (magenta)
+                from PIL import ImageChops
+                corner_mask = Image.new("L", (new_w, new_h), 0)
+                ImageDraw.Draw(corner_mask).rounded_rectangle(
+                    [0, 0, new_w - 1, new_h - 1], radius=16, fill=255)
+
+                def _proc(frm, size=(new_w, new_h)):
+                    f = _apply_frame_modifiers(_resize_frame(frm, size), modifiers)
+                    alpha = ImageChops.multiply(f.getchannel("A"), corner_mask)
+                    out = Image.new("RGB", (CW_G, CH_G), (255, 0, 255))
+                    out.paste(f.convert("RGB"), (0, 0), alpha)
+                    if has_layer:
+                        out.paste(layer_rgb, (0, 0), layer_a)
+                    return out
+
+                t_prep = time.time()
+                src_iter = (_iter_image_frames(gif_pil) if msg_type == "gif"
+                            else _iter_video_frames(cap, fps, n_src, (new_w, new_h)))
+                processed_frames, gif_delays, pending = [], [], []
+                for frm, d in src_iter:
+                    if frm is None:              # frame sautée (sous-échantillonnage)
+                        if gif_delays: gif_delays[-1] += d
+                        continue
+                    pending.append(_gif_work_pool.submit(_proc, frm))
+                    gif_delays.append(d)
+                    if len(pending) >= 32:       # mémoire bornée pendant le traitement
+                        processed_frames.extend(fu.result() for fu in pending[:16])
+                        del pending[:16]
+                processed_frames.extend(fu.result() for fu in pending)
+                gif_delays = [max(10, int(round(x))) for x in gif_delays]
+            finally:
+                if cap is not None:
+                    try: cap.release()
                     except Exception: pass
-                fb_rgb = Image.new("RGB", (CW_FB, CH_FB), (255, 0, 255))
-                fb_rgb.paste(fb_img.convert("RGB"), mask=fb_img.split()[3])
-                def _show_fb(ci=fb_rgb, cw=CW_FB, ch=CH_FB, i_h=ih, bh=BAR_H, dur=duration, ts=sent_timestamp):
-                    try:
-                        x, y = _compute_position(config, sw, sh, cw, ch)
-                        win = tk.Toplevel(app_root)
-                        win.overrideredirect(True); win.attributes("-topmost", True)
-                        win.configure(bg="#FF00FF")
-                        win.attributes("-transparentcolor", "#FF00FF")
-                        win.geometry(f"{cw}x{ch}+{x}+{y}")
-                        cv_w = tk.Canvas(win, width=cw, height=ch, bg="#FF00FF", highlightthickness=0)
-                        cv_w.pack()
-                        ph = ImageTk.PhotoImage(ci)
-                        cv_w.create_image(0, 0, anchor="nw", image=ph)
-                        bar_id = cv_w.create_rectangle(0, i_h, cw, i_h+bh, fill=C_RED, outline="")
-                        win._photo = ph
-                        _animate_bar(win, cv_w, bar_id, i_h, cw, bh, dur, ts, on_done=_signal_done)
-                    except Exception as e:
-                        log(f"[OVERLAY] GIF-fallback UI error: {e}")
-                        _signal_done()
-                app_root.after(0, _show_fb)
-                return
+                if tmp_vid:
+                    try: os.remove(tmp_vid)
+                    except Exception: pass
 
-            # Extraire toutes les frames GIF correctement (gestion delta frames)
-            gif_frames = []
-            gif_delays = []
-            try:
-                gif_pil.seek(0)
-                gif_size = gif_pil.size
-                # Créer un canvas de composition qui accumule les deltas
-                canvas = Image.new("RGBA", gif_size, (0, 0, 0, 0))
-                prev_canvas = canvas.copy()
-                while True:
-                    # Lire delay et disposal AVANT de convertir (ils sont dans .info à chaque frame)
-                    delay = gif_pil.info.get("duration", 80)
-                    gif_delays.append(max(20, int(delay)))
-                    disposal = gif_pil.info.get("disposal", 0)
+            if not processed_frames:
+                log("[OVERLAY] GIF sans frame lisible"); return
+            loop_s = sum(gif_delays) / 1000.0
+            log(f"[OVERLAY] GIF préparé en {time.time() - t_prep:.1f}s")
 
-                    # Position de la frame via .tile (format: [(decoder, (x,y,x2,y2), ...)])
-                    frame_x, frame_y = 0, 0
-                    try:
-                        if gif_pil.tile:
-                            tile_box = gif_pil.tile[0][1]  # (x, y, x2, y2)
-                            frame_x = int(tile_box[0])
-                            frame_y = int(tile_box[1])
-                    except Exception:
-                        frame_x, frame_y = 0, 0
-
-                    # Convertir la frame courante en RGBA
-                    frame_rgba = gif_pil.convert("RGBA")
-
-                    # Sauvegarder le canvas avant modification (pour disposal=3)
-                    prev_canvas = canvas.copy()
-
-                    # Clamp : éviter que la frame dépasse les bords du canvas (fréquent avec Tenor)
-                    fw, fh = frame_rgba.size
-                    cw_g, ch_g = gif_size
-                    if frame_x + fw > cw_g or frame_y + fh > ch_g:
-                        crop_w = min(fw, max(0, cw_g - frame_x))
-                        crop_h = min(fh, max(0, ch_g - frame_y))
-                        if crop_w <= 0 or crop_h <= 0:
-                            # Frame entièrement hors canvas → répéter la frame précédente
-                            gif_frames.append(canvas.copy())
-                            try:
-                                gif_pil.seek(gif_pil.tell() + 1)
-                            except EOFError:
-                                break
-                            continue
-                        frame_rgba = frame_rgba.crop((0, 0, crop_w, crop_h))
-
-                    # Composer la frame sur le canvas à sa position
-                    canvas_copy = canvas.copy()
-                    canvas_copy.alpha_composite(frame_rgba, (frame_x, frame_y))
-                    gif_frames.append(canvas_copy.copy())
-
-                    # Mettre à jour le canvas selon la méthode de disposal
-                    if disposal == 2:
-                        # Restaurer le fond : effacer la zone de la frame en transparent
-                        canvas = canvas.copy()
-                        clear = Image.new("RGBA", frame_rgba.size, (0, 0, 0, 0))
-                        canvas.paste(clear, (frame_x, frame_y))
-                    elif disposal == 3:
-                        # Restaurer l'état précédent
-                        canvas = prev_canvas
-                    else:
-                        # Disposal 0 ou 1 : conserver le canvas composé
-                        canvas = canvas_copy
-
-                    try:
-                        gif_pil.seek(gif_pil.tell() + 1)
-                    except EOFError:
-                        break
-            except Exception as e:
-                log(f"[OVERLAY] GIF extraction frames: {e}")
-                if not gif_frames:
-                    return
-
-            # Redimensionner
-            sample = gif_frames[0]
-            gw, gh = sample.size
-            if "grand" in modifiers:
-                max_w, max_h = int(sw * 0.80), int(sh * 0.80)
-            elif "petit" in modifiers:
-                max_w, max_h = 180, 180
-            else:
-                max_w, max_h = 600, 500
-            scale = min(max_w / max(gw, 1), max_h / max(gh, 1), 1.0)
-            new_w = max(1, int(gw * scale)); new_h = max(1, int(gh * scale))
-
-            # Préparer les frames redimensionnées + coins arrondis + badge
-            _av_url_gif = content.get("avatar_url", "")
-            badge_gif = None
-            if author:
-                try:
-                    badge_gif = _build_author_badge(author, _av_url_gif, new_w)
-                except Exception: pass
-
-            CW_G = new_w; CH_G = new_h + BAR_H
-            processed_frames = []
-            for frm in gif_frames:
-                f = frm.resize((new_w, new_h), Image.LANCZOS)
-                f = _round_corners(f, radius=16)
-                bg_f = Image.new("RGBA", (CW_G, CH_G), (255, 0, 255, 255))
-                bg_f.alpha_composite(f, (0, 0))
-                if badge_gif:
-                    bx = 8; by = 8
-                    bg_f.alpha_composite(badge_gif.copy(), (bx, by))
-                rgb_f = Image.new("RGB", (CW_G, CH_G), (255, 0, 255))
-                rgb_f.paste(bg_f.convert("RGB"), mask=bg_f.split()[3])
-                processed_frames.append(rgb_f)
-
-            total_ms = sum(gif_delays)
+            # Durée : le GIF est joué au moins une fois en entier (sauf !flash / !long)
+            if dur_override is None and loop_s > duration:
+                duration = min(loop_s, _GIF_MAX_LOOP_S)
 
             def _show_gif(frames=processed_frames, delays=gif_delays,
                           cw=CW_G, ch=CH_G, i_h=new_h, bh=BAR_H,
-                          anim=animation, dur=duration, ts=sent_timestamp):
+                          anim=animation, dur=duration, mods=modifiers):
+                win = None
                 try:
                     x, y = _compute_position(config, sw, sh, cw, ch)
                     x = max(0, min(x, sw - cw))
@@ -1441,6 +1701,7 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                     for i, f in enumerate(frames[:BATCH]):
                         photos[i] = ImageTk.PhotoImage(f)
                     def _fill_photos(start=BATCH, ph=photos, fr=frames):
+                        if not win.winfo_exists(): return
                         for i in range(start, min(start + BATCH, len(fr))):
                             ph[i] = ImageTk.PhotoImage(fr[i])
                         if start + BATCH < len(fr):
@@ -1451,17 +1712,14 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                     bar_id = cv_w.create_rectangle(0, i_h, cw, i_h + bh, fill=C_RED, outline="")
 
                     # Stocker TOUT sur win pour éviter tout GC
-                    win._gif_photos  = photos
-                    win._gif_delays  = delays
-                    win._gif_idx     = 0
-                    win._gif_canvas  = cv_w
-                    win._gif_img_id  = img_id
-                    win._gif_bar_id  = bar_id
-                    win._gif_i_h     = i_h
-                    win._gif_cw      = cw
-                    win._gif_bh      = bh
-                    win._gif_dur     = float(max(1, dur))
-                    win._gif_deadline = None  # fixé par _start_gif au démarrage réel
+                    win._gif_photos   = photos
+                    win._gif_frames   = frames
+                    win._gif_delays   = delays
+                    win._gif_idx      = 0
+                    win._gif_dur      = float(max(1.0, dur))
+                    win._gif_deadline = None   # fixé quand l'animation d'entrée est finie
+                    win._gif_frozen   = anim in ("spin", "glitch")  # l'anim pilote l'image
+                    win._gif_blur_end = None
 
                     # Garde-fou : _signal_done ne doit être appelée qu'une seule fois
                     _gif_done_sent = [False]
@@ -1471,55 +1729,84 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                             _signal_done()
 
                     def _tick(w=win):
-                        if not w.winfo_exists():
-                            _gif_signal_done()
-                            return
-                        # deadline None = animation d'entrée en cours → reschedule sans rien faire
-                        if w._gif_deadline is None:
-                            w.after(50, w._gif_tick)
-                            return
+                        try:
+                            if not w.winfo_exists():
+                                _gif_signal_done(); return
+                        except Exception:
+                            _gif_signal_done(); return
                         now = time.time()
-                        if now >= w._gif_deadline:
+                        if w._gif_deadline is not None and now >= w._gif_deadline:
                             try: w.destroy()
-                            except: pass
+                            except Exception: pass
                             _gif_signal_done()
                             return
                         n = len(w._gif_photos)
                         idx = w._gif_idx % n
-                        ph = w._gif_photos[idx]
-                        if ph is not None:
-                            w._gif_canvas.itemconfig(w._gif_img_id, image=ph)
-                        # Si ph est None (batch pas encore chargé), on avance quand même
-                        remaining = max(0.0, w._gif_deadline - now)
-                        frac = remaining / w._gif_dur
-                        w._gif_canvas.coords(w._gif_bar_id, 0, w._gif_i_h,
-                                             int(w._gif_cw * frac), w._gif_i_h + w._gif_bh)
-                        w._gif_idx += 1
-                        delay_ms = w._gif_delays[idx % len(w._gif_delays)]
+                        if not w._gif_frozen:
+                            ph = w._gif_photos[idx]
+                            if w._gif_blur_end is not None and now < w._gif_blur_end:
+                                # !flou : la frame courante se défloute progressivement
+                                try:
+                                    from PIL import ImageFilter
+                                    r = 12.0 * (w._gif_blur_end - now) / _GIF_BLUR_S
+                                    ph = ImageTk.PhotoImage(
+                                        w._gif_frames[idx].filter(ImageFilter.GaussianBlur(radius=r)))
+                                    w._gif_blur_photo = ph
+                                except Exception:
+                                    pass
+                            if ph is not None:   # None = batch pas encore chargé
+                                cv_w.itemconfig(img_id, image=ph)
+                            w._gif_idx += 1
+                        # Barre : pleine pendant l'anim d'entrée, puis se vide
+                        if w._gif_deadline is None:
+                            frac = 1.0
+                        else:
+                            frac = max(0.0, (w._gif_deadline - now) / w._gif_dur)
+                        cv_w.coords(bar_id, 0, i_h, int(cw * frac), i_h + bh)
+                        delay_ms = w._gif_delays[idx % len(w._gif_delays)] if not w._gif_frozen else 40
                         w.after(delay_ms, w._gif_tick)
 
-                    def _start_gif(w=win):
+                    def _start_countdown(w=win):
+                        if not w.winfo_exists(): return
+                        w._gif_frozen   = False
                         w._gif_deadline = time.time() + w._gif_dur
-                        w._gif_idx = 0
-                        w._gif_tick()  # via win
+                        if anim == "flou":
+                            w._gif_blur_end = time.time() + _GIF_BLUR_S
 
-                    # Stocker _tick sur win pour le protéger du GC
-                    win._gif_tick = _tick
+                    win._gif_tick = _tick   # protégé du GC
+                    _tick()                 # la lecture démarre tout de suite
 
                     if anim == "fondu":
-                        _anim_fondu(win, cv_w, img_id, x, y, cw, ch, on_done=_start_gif)
+                        _anim_fondu(win, cv_w, img_id, x, y, cw, ch, on_done=_start_countdown)
                     elif anim == "zoom":
-                        _anim_zoom(win, cv_w, img_id, x, y, cw, ch, on_done=_start_gif)
+                        _anim_zoom(win, cv_w, img_id, x, y, cw, ch, on_done=_start_countdown)
                     elif anim == "chute":
-                        _anim_chute(win, cv_w, img_id, x, y, cw, ch, on_done=_start_gif)
+                        _anim_chute(win, cv_w, img_id, x, y, cw, ch, on_done=_start_countdown)
+                    elif anim == "spin":
+                        _anim_spin(win, cv_w, img_id, x, y, cw, ch,
+                                   frames[0].crop((0, 0, cw, i_h)), on_done=_start_countdown)
+                    elif anim == "glitch":
+                        _anim_glitch(win, cv_w, img_id, x, y, cw, ch,
+                                     frames[0].crop((0, 0, cw, i_h)), on_done=_start_countdown)
+                    elif anim == "tremble":
+                        _anim_tremble(win, cv_w, img_id, x, y, cw, ch, on_done=_start_countdown)
+                    elif anim == "yeet":
+                        # le GIF continue de s'animer pendant qu'il traverse l'écran
+                        _anim_yeet(win, cv_w, img_id, x, y, cw, ch, sw, sh, on_done=_gif_signal_done)
                     else:
-                        _start_gif()
+                        _start_countdown()
 
-                    log(f"[OVERLAY] GIF {cw}x{ch} {len(frames)} frames anim={anim}")
+                    log(f"[OVERLAY] GIF {cw}x{ch} {len(frames)} frames "
+                        f"{sum(delays)/1000:.1f}s/boucle dur={dur:.1f}s anim={anim} mods={mods}")
                 except Exception as e:
                     log(f"[OVERLAY] GIF UI error: {e}")
                     import traceback; log(traceback.format_exc())
+                    try:
+                        if win is not None: win.destroy()
+                    except Exception: pass
+                    _signal_done()
             app_root.after(0, _show_gif)
+            return True
 
 
         elif msg_type == "video" and vid_url:
@@ -1712,8 +1999,10 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                 except Exception as e:
                     log(f"[OVERLAY] Video UI error: {e}")
                     import traceback; log(traceback.format_exc())
+                    _signal_done()
 
             app_root.after(0, _show_video)
+            return True
 
         # ── TEXTE ──────────────────────────────────────────────────────────
         else:
@@ -1779,7 +2068,9 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
                         _start_bar()
                 except Exception as e:
                     log(f"[OVERLAY] Texte UI error: {e}")
+                    _signal_done()
             app_root.after(0, _show_text)
+            return True
 
     except Exception as e:
         log(f"[OVERLAY] Error: {e}")
@@ -1795,7 +2086,7 @@ class Overlay:
         # ── Historique ────────────────────────────────────────────────────
         _push_history({
             "ts":     datetime.now(),
-            "type":   content.get("type", "?"),
+            "type":   "gif" if content.get("type") == "gifv" else content.get("type", "?"),
             "author": content.get("author", ""),
             "avatar": content.get("avatar_url", ""),
             "text":   content.get("text", ""),
@@ -1810,6 +2101,79 @@ bot_config = {}
 GIF_EXTS   = {".gif"}
 IMAGE_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".jfif",".bmp",".tiff",".tif",".avif",".heic",".ico",".ppm",".pgm"}
 VIDEO_EXTS = {".mp4",".mov",".webm",".mkv",".avi"}
+
+# ── Résolution des GIF Discord : Tenor, Giphy, pages web, emojis, stickers ──
+_URL_RE          = re.compile(r'https?://[^\s<>]+')
+_CUSTOM_EMOJI_RE = re.compile(r'<(a?):(\w+):(\d+)>')
+
+def _strip_urls(text):
+    """Retire les liens du message : il ne reste que le texte et les commandes
+    (@pseudo, !anim, #modif, !long…) qui s'appliquent au média."""
+    return re.sub(r'\s{2,}', ' ', _URL_RE.sub('', text or '')).strip()
+
+def _url_ext(url):
+    return os.path.splitext((url or "").lower().split("?")[0].split("#")[0])[1]
+
+def _is_tenor(url):
+    return bool(re.search(r'(^|[/.])tenor\.com/', url or "", re.I))
+
+def _is_giphy(url):
+    return bool(re.search(r'(^|[/.])giphy\.com/', url or "", re.I))
+
+def _page_gif_url(url, allow_video=False):
+    """Lit une page web (Tenor, Klipy, Imgur…) et renvoie son média GIF annoncé
+    dans les balises og:* : ("gif", url) ou, si allow_video, ("gifv", url_mp4).
+    Bloquant : à lancer dans un executor."""
+    try:
+        r = _get_session().get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        if "html" not in r.headers.get("Content-Type", "").lower():
+            return None
+        meta = {}
+        for tag in re.findall(r'<meta[^>]+>', r.text[:400_000]):
+            k = re.search(r'(?:property|name)=["\']([^"\']+)["\']', tag)
+            v = re.search(r'content=["\']([^"\']+)["\']', tag)
+            if k and v:
+                meta.setdefault(k.group(1).lower(), v.group(1).replace("&amp;", "&"))
+        img = meta.get("og:image") or meta.get("og:image:url") or meta.get("twitter:image") or ""
+        if img and (_url_ext(img) == ".gif" or meta.get("og:image:type", "").lower() == "image/gif"):
+            return ("gif", img)
+        vid = meta.get("og:video:secure_url") or meta.get("og:video") or meta.get("og:video:url") or ""
+        if allow_video and _url_ext(vid) in (".mp4", ".webm"):
+            return ("gifv", vid)
+    except Exception as e:
+        log(f"[GIF] Page illisible ({url}) : {e}")
+    return None
+
+def _resolve_tenor_gif(url):
+    """Lien Tenor (tenor.com/view/…, tenor.com/xxxx.gif…) -> URL directe du .gif.
+
+    La clé API Tenor d'origine n'est plus valide : on lit la page Tenor et on
+    prend sa balise og:image, qui pointe sur le .gif du lien (et pas sur un GIF
+    « suggéré » de la même page)."""
+    if "media" in url.lower() and _url_ext(url) == ".gif":
+        return url
+    res = _page_gif_url(url)
+    if res and res[0] == "gif":
+        return res[1]
+    log(f"[TENOR] Aucun GIF trouvé pour : {url}")
+    return None
+
+def _giphy_gif_url(url):
+    """Lien giphy.com/gifs/... (ou media.giphy.com) -> URL directe du .gif."""
+    m = (re.search(r'giphy\.com/media/(?:v1\.[^/]+/)?([A-Za-z0-9]+)/', url)
+         or re.search(r'i\.giphy\.com/(?:media/)?([A-Za-z0-9]+)(?:\.gif|/)', url)
+         or re.search(r'giphy\.com/(?:gifs|stickers|embed)/(?:[^/?#]*-)?([A-Za-z0-9]+)/?(?:[?#]|$)', url))
+    return f"https://media.giphy.com/media/{m.group(1)}/giphy.gif" if m else None
+
+def _emoji_only_url(text):
+    """Message composé uniquement d'emoji(s) personnalisé(s) (+ commandes) :
+    URL de l'image du premier emoji (.gif s'il est animé), sinon None."""
+    clean = parse_commands(text or "")[5]
+    m = _CUSTOM_EMOJI_RE.search(clean)
+    if not m or _CUSTOM_EMOJI_RE.sub('', clean).strip():
+        return None
+    ext = "gif" if m.group(1) == "a" else "png"
+    return f"https://cdn.discordapp.com/emojis/{m.group(3)}.{ext}?size=256&quality=lossless"
 
 # ── bot Discord ────────────────────────────────────────────────────────────
 bot = None; bot_loop = None
@@ -1866,98 +2230,118 @@ def start_bot(token, cfg):
                 payload["mention_map"]    = mention_map
                 overlay_instance.show(payload, bot_config)
 
-            # ── Pièces jointes ─────────────────────────────────────────────
+            # Texte transmis avec le média : sans les liens, mais avec toutes les
+            # commandes (@pseudo, !anim, #modif, !long, !muet…) pour qu'elles s'appliquent
+            # aussi aux GIF Tenor / Giphy / liens directs (avant elles étaient perdues).
+            media_text = _strip_urls(msg_text)
+            loop = asyncio.get_running_loop()
+
+            def _push_media(kind, url, text=None):
+                key = "video_url" if kind in ("video", "gifv") else "image_url"
+                _push({"type": kind, "author": author, key: url, "avatar_url": avatar_url,
+                       "text": media_text if text is None else text})
+                log(f"[BOT] Média {kind} : {url[:90]}")
+
+            # NB : un « image » animé (WebP/PNG/APNG) est détecté au téléchargement
+            # et joué comme un GIF ; un « gif » d'une seule frame s'affiche en image.
+
+            # ── 1. Pièces jointes ──────────────────────────────────────────
             for att in message.attachments:
                 ext   = os.path.splitext(att.filename.lower())[1]
                 ctype = (att.content_type or "").lower()
                 if ext in GIF_EXTS or ctype.startswith("image/gif"):
-                    _push({"type":"gif","author":author,"image_url":att.url,"avatar_url":avatar_url,"text":msg_text}); return
+                    _push_media("gif", att.url); return
                 if ext in IMAGE_EXTS or ctype.startswith("image/"):
-                    _push({"type":"image","author":author,"image_url":att.url,"avatar_url":avatar_url,"text":msg_text}); return
+                    _push_media("image", att.url); return
                 if ext in VIDEO_EXTS or ctype.startswith("video/"):
-                    _push({"type":"video","author":author,"video_url":att.url,"avatar_url":avatar_url,"text":msg_text}); return
+                    _push_media("video", att.url); return
 
-            # ── Embeds Discord ─────────────────────────────────────────────
+            # ── 2. Stickers (GIF / APNG animés, PNG) ───────────────────────
+            for st in getattr(message, "stickers", []) or []:
+                fmt = str(getattr(st, "format", "")).lower()
+                if "lottie" in fmt:
+                    continue           # format vectoriel non affichable
+                st_url = str(getattr(st, "url", "") or "")
+                if st_url:
+                    _push_media("gif" if "gif" in fmt else "image", st_url); return
+
+            # ── 3. Embeds Discord (gifv = GIF du sélecteur, Tenor, Giphy, Imgur…) ─
             for emb in message.embeds:
                 emb_type = (emb.type or "").lower()
+                emb_url  = str(emb.url or "")
+                vid_url  = ""
+                if emb.video:
+                    vid_url = str(emb.video.proxy_url or emb.video.url or "")
+                thumb = str(emb.thumbnail.url) if (emb.thumbnail and emb.thumbnail.url) else ""
                 if emb_type == "gifv":
-                    tenor_gif_url = None
-                    if emb.url and "tenor.com" in emb.url:
-                        try:
-                            m_tenor = re.search(r'-(\d+)(?:/)?$', emb.url.rstrip('/'))
-                            if not m_tenor:
-                                m_tenor = re.search(r'[/-](\d{6,})(?:[^/]*)$', emb.url)
-                            if m_tenor:
-                                tenor_id = m_tenor.group(1)
-                                api_url = (
-                                    f"https://tenor.googleapis.com/v2/posts"
-                                    f"?ids={tenor_id}"
-                                    f"&key=AIzaSyAyimkuYQYF_FXVALexPuGQctUWRURdCDc"
-                                    f"&media_filter=gif,mediumgif"
-                                )
-                                loop = asyncio.get_event_loop()
-                                def _fetch_tenor(u=api_url):
-                                    return _get_session().get(u, timeout=6).json()
-                                tenor_data = await loop.run_in_executor(None, _fetch_tenor)
-                                results = tenor_data.get("results", [])
-                                if results:
-                                    fmts = results[0].get("media_formats", {})
-                                    tenor_gif_url = (
-                                        fmts.get("gif") or fmts.get("mediumgif") or {}
-                                    ).get("url")
-                        except Exception as _te:
-                            log(f"[TENOR] API error: {_te}")
-                        if not tenor_gif_url and emb.thumbnail and emb.thumbnail.url:
-                            _thumb = str(emb.thumbnail.url)
-                            _tl = _thumb.lower().split("?")[0]
-                            if _tl.endswith(".gif") or ".gif" in _tl:
-                                tenor_gif_url = _thumb
-                    if tenor_gif_url:
-                        _push({"type":"gif","author":author,"image_url":tenor_gif_url,"avatar_url":avatar_url,"text":""}); return
-                    if emb.video and emb.video.url:
-                        _push({"type":"video","author":author,"video_url":str(emb.video.url),"avatar_url":avatar_url,"text":""}); return
-                    elif emb.url:
-                        gif_url = str(emb.url)
-                        if emb.thumbnail and emb.thumbnail.url:
-                            gif_url = str(emb.thumbnail.url)
-                        _push({"type":"image","author":author,"image_url":gif_url,"avatar_url":avatar_url,"text":""}); return
+                    gif_url = None
+                    if _url_ext(emb_url) == ".gif":
+                        gif_url = emb_url
+                    elif _is_tenor(emb_url):
+                        gif_url = await loop.run_in_executor(None, _resolve_tenor_gif, emb_url)
+                    elif _is_giphy(emb_url):
+                        gif_url = _giphy_gif_url(emb_url)
+                    if not gif_url and _url_ext(thumb) == ".gif":
+                        gif_url = thumb
+                    if gif_url:
+                        _push_media("gif", gif_url); return
+                    if vid_url:        # GIF au format vidéo : joué en boucle, sans son
+                        _push_media("gifv", vid_url); return
+                    if thumb or emb_url:
+                        _push_media("image", thumb or emb_url); return
                 elif emb_type == "image":
-                    img_u = ""
-                    if emb.thumbnail and emb.thumbnail.url:
-                        img_u = str(emb.thumbnail.url)
-                    elif emb.image and emb.image.url:
-                        img_u = str(emb.image.url)
+                    img_u = thumb or (str(emb.image.url) if (emb.image and emb.image.url) else "")
                     if img_u:
-                        ext_e = os.path.splitext(img_u.lower().split("?")[0])[1]
-                        t = "gif" if ext_e in GIF_EXTS else "image"
-                        _push({"type":t,"author":author,"image_url":img_u,"avatar_url":avatar_url,"text":""}); return
+                        _push_media("gif" if _url_ext(img_u) in GIF_EXTS else "image", img_u); return
 
-            # ── URLs dans le texte ─────────────────────────────────────────
-            for url in re.findall(r'https?://\S+', msg_text):
+            # ── 4. Liens dans le texte ─────────────────────────────────────
+            # (Discord ajoute souvent l'embed Tenor/Giphy APRÈS l'envoi du message :
+            #  on résout donc aussi les liens directement.)
+            for url in _URL_RE.findall(msg_text):
                 url = url.rstrip(".,!?)>")
-                if re.search(r'tenor\.com/view/', url) or re.search(r'giphy\.com/gifs/', url):
-                    continue
-                path_part = url.lower().split("?")[0]
-                ext = os.path.splitext(path_part)[1]
+                ext = _url_ext(url)
+                gif_site = _is_tenor(url) or _is_giphy(url)
                 if ext in GIF_EXTS:
-                    _push({"type":"gif","author":author,"image_url":url,"avatar_url":avatar_url,"text":""}); return
+                    _push_media("gif", url); return
+                if ext in VIDEO_EXTS and gif_site:
+                    _push_media("gifv", url); return
                 if ext in IMAGE_EXTS:
-                    _push({"type":"image","author":author,"image_url":url,"avatar_url":avatar_url,"text":""}); return
+                    _push_media("image", url); return
                 if ext in VIDEO_EXTS:
-                    _push({"type":"video","author":author,"video_url":url,"avatar_url":avatar_url,"text":""}); return
+                    _push_media("video", url); return
+                if _is_tenor(url):
+                    gif_url = await loop.run_in_executor(None, _resolve_tenor_gif, url)
+                    if gif_url:
+                        _push_media("gif", gif_url); return
+                    continue
+                if _is_giphy(url):
+                    gif_url = _giphy_gif_url(url)
+                    if gif_url:
+                        _push_media("gif", gif_url); return
+                    continue
                 try:
-                    loop = asyncio.get_event_loop()
                     def _do_head(u=url):
                         s = _get_session()
                         return s.head(u, timeout=5, allow_redirects=True).headers.get("Content-Type","").lower()
                     ctype = await loop.run_in_executor(None, _do_head)
                     if ctype.startswith("image/gif"):
-                        _push({"type":"gif","author":author,"image_url":url,"avatar_url":avatar_url,"text":""}); return
+                        _push_media("gif", url); return
                     if ctype.startswith("image/"):
-                        _push({"type":"image","author":author,"image_url":url,"avatar_url":avatar_url,"text":""}); return
+                        _push_media("image", url); return
                     if ctype.startswith("video/"):
-                        _push({"type":"video","author":author,"video_url":url,"avatar_url":avatar_url,"text":""}); return
-                except: pass
+                        _push_media("video", url); return
+                    if "html" in ctype or not ctype:
+                        # page d'un site de GIF (Klipy, Imgur…) : son aperçu og:image .gif
+                        res = await loop.run_in_executor(None, _page_gif_url, url)
+                        if res:
+                            _push_media(res[0], res[1]); return
+                except Exception: pass
+
+            # ── 5. Emoji personnalisé (animé ou non) envoyé seul ───────────
+            emoji_url = _emoji_only_url(msg_text)
+            if emoji_url:
+                _push_media("gif" if ".gif" in emoji_url else "image", emoji_url,
+                            text=_CUSTOM_EMOJI_RE.sub('', media_text).strip()); return
 
             if msg_text and bot_config.get("show_text", True):
                 _push({"type":"text","author":author,"text":msg_text,"avatar_url":avatar_url})
@@ -2717,6 +3101,31 @@ def _build_memedrop_app_class():
                 sw_cv.configure(cursor="hand2")
                 self._swatch_btns[col_hex] = sw_cv
 
+            # ── MISES À JOUR ───────────────────────────────────────────────
+            self._section("MISES À JOUR")
+            card5 = self._card()
+            ver_row = self._row(card5, "Version installée",
+                                "Les mises à jour conservent ton token et l'ID du salon")
+            ctk.CTkLabel(ver_row, text=f"v{APP_VERSION}", font=(_FONT, 12, "bold"),
+                         text_color=C_TEXT).pack(side="right", padx=14)
+            self._divider(card5)
+            self._sw_autoupd = self._switch_row(card5, "Vérifier automatiquement",
+                                                self.config_data.get("auto_update_check", True),
+                                                "Au démarrage puis toutes les 6 h",
+                                                on_change=self._auto_save)
+            self._divider(card5)
+            upd_row = tk.Frame(card5, bg=C_CARD)
+            upd_row.pack(fill="x", padx=18, pady=12)
+            self._btn_check_upd = ctk.CTkButton(
+                upd_row, text="🔄  Rechercher des mises à jour", height=34,
+                fg_color=C_RED, hover_color=C_RED_H, corner_radius=10,
+                font=(_FONT, 11, "bold"), command=self._manual_update_check)
+            self._btn_check_upd.pack(side="left")
+            self._lbl_upd_status = tk.Label(
+                upd_row, text=getattr(self, "_upd_status_text", "") or self._default_update_status(),
+                font=(_FONT, 9), fg=C_MUTED, bg=C_CARD, justify="left", wraplength=200)
+            self._lbl_upd_status.pack(side="left", padx=12)
+
             # padding bas
             ctk.CTkFrame(self._content, fg_color="transparent", height=14).pack()
 
@@ -3354,10 +3763,56 @@ def _build_memedrop_app_class():
             self.config_data["random_position"]  = self._sw_random.get() == 1
             self.config_data["position"]         = self._selected_pos
             self.config_data["accent_color"]     = getattr(self, "_accent_var", "#e63333")
+            if hasattr(self, "_sw_autoupd"):
+                self.config_data["auto_update_check"] = self._sw_autoupd.get() == 1
             save_config(self.config_data)
             global bot_config
             bot_config.update(self.config_data)
             log("[CONFIG] Réglages auto-sauvegardés")
+
+        # ── Mises à jour (onglet Réglages) ────────────────────────────────
+        def _default_update_status(self):
+            last = _update_state.get("last_check")
+            if last:
+                return f"Dernière vérification : {last.strftime('%H:%M')}"
+            return "Jamais vérifié pendant cette session"
+
+        def _set_update_status(self, text, color=None):
+            self._upd_status_text = text
+            lbl = getattr(self, "_lbl_upd_status", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text=text, fg=color or C_MUTED)
+            except Exception:
+                pass
+
+        def _manual_update_check(self):
+            self._set_update_status("Recherche en cours…")
+            btn = getattr(self, "_btn_check_upd", None)
+            try:
+                if btn is not None and btn.winfo_exists():
+                    btn.configure(state="disabled")
+            except Exception:
+                pass
+            check_for_update(self, manual=True, on_result=self._on_update_result)
+
+        def _on_update_result(self, status, info):
+            """Appelé (thread Tk) après chaque vérification, manuelle ou automatique."""
+            btn = getattr(self, "_btn_check_upd", None)
+            try:
+                if btn is not None and btn.winfo_exists():
+                    btn.configure(state="normal")
+            except Exception:
+                pass
+            hour = datetime.now().strftime("%H:%M")
+            if status == "update":
+                self._set_update_status(f"Version {info.get('version')} disponible ! ({hour})", C_GREEN)
+            elif status == "uptodate":
+                self._set_update_status(f"FileScreen est à jour ✓ ({hour})", C_GREEN)
+            elif status == "busy":
+                self._set_update_status("Une vérification est déjà en cours…")
+            else:
+                self._set_update_status("Vérification impossible (pas de connexion ?)", C_RED)
 
         def _save(self):
             self._auto_save()
@@ -3557,7 +4012,7 @@ if __name__ == "__main__":
         app = MemedropApp()
         global _app_root; _app_root = app
         app.after(200, _process_overlay_queue, app)
-        app.after(3000, lambda: check_for_update(app))  # vérif MàJ 3s après démarrage
+        schedule_update_checks(app)  # vérif MàJ 3 s après le démarrage puis toutes les 6 h
         app.mainloop()
 
     splash.after(30, _check_libs_ready)
