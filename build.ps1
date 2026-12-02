@@ -24,6 +24,11 @@ if (-not (Test-Path $py)) {
 & $py -m pip install --quiet -r requirements.txt cx_Freeze
 if ($LASTEXITCODE -ne 0) { throw 'Installation des dépendances impossible' }
 
+# ffmpeg embarqué : static_ffmpeg le télécharge dans son dossier, qui est ensuite
+# inclus dans l'exécutable (son des vidéos dispo dès le 1er lancement, hors ligne)
+& $py -c "from static_ffmpeg import run; print(run.get_or_fetch_platform_executables_else_raise()[0])"
+if ($LASTEXITCODE -ne 0) { throw 'Téléchargement de ffmpeg impossible' }
+
 # 2) Exécutable (dossier dist\FileScreen : FileScreen.exe + lib\ + DLL)
 if (Test-Path dist\FileScreen) { Remove-Item -Recurse -Force dist\FileScreen }
 & $py setup_freeze.py build_exe | Out-Null
