@@ -79,7 +79,7 @@ Tu peux aussi télécharger manuellement le dernier installeur sur la page [Rele
 - Les dépendances suivantes :
 
 ```
-pip install customtkinter discord.py requests pillow pygame opencv-python static-ffmpeg numpy
+pip install -r requirements.txt
 ```
 
 ### Lancer
@@ -92,11 +92,16 @@ python main.py
 
 ## Publier une mise à jour (pour les développeurs)
 
-1. Incrémente `APP_VERSION` dans `main.py` (ex: `"2.4.0"`)
-2. Compile l'installeur `.exe` (Inno Setup ou NSIS)
-3. Sur GitHub, crée une **Release** avec le tag `v2.4.0`
-4. Upload le fichier `.exe` en tant qu'**asset** de la release
-5. FileScreen détectera automatiquement la nouvelle version au prochain démarrage des utilisateurs
+1. Incrémente `APP_VERSION` dans `main.py` (ex: `"2.5.0"`)
+2. Compile l'installeur : `powershell -ExecutionPolicy Bypass -File build.ps1`
+   (prérequis : Python 3.14 et [Inno Setup 6](https://jrsoftware.org/isinfo.php) — `winget install JRSoftware.InnoSetup`).
+   Résultat : `dist\FileScreen_Setup.exe`
+3. Sur GitHub, crée une **Release** avec le tag `v2.5.0`
+4. Upload `FileScreen_Setup.exe` en tant qu'**asset** de la release
+5. FileScreen détectera automatiquement la nouvelle version (au démarrage, toutes les 6 h, ou via le bouton **Rechercher des mises à jour**)
+
+> L'exécutable est construit avec **cx_Freeze** (`setup_freeze.py`) et l'installeur avec **Inno Setup** (`installer/FileScreen.iss`).
+> Ne change pas `AppId=FileScreen` dans le script Inno : c'est ce qui permet de mettre à jour les installations existantes au lieu d'en créer une deuxième.
 
 ---
 

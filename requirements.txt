@@ -1,0 +1,9 @@
+customtkinter
+discord.py
+requests
+pillow
+pygame-ce
+opencv-python
+static-ffmpeg
+numpy
+pystray

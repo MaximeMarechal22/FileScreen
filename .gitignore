@@ -40,3 +40,8 @@ desktop.ini
 .idea/
 *.sublime-project
 *.sublime-workspace
+
+# ── Build FileScreen (build.ps1) ───────────────────────────────────────────
+.venv-build/
+config_backup.json
+*.egg-info/
