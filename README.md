@@ -16,6 +16,7 @@
 - **Ciblage par pseudo** — un overlay peut ne s'afficher que pour un utilisateur précis (`@pseudo`)
 - **Son d'annonce** — bip sonore configurable à l'arrivée d'un overlay
 - **Couleur d'accent personnalisable** — interface adaptée à ta charte
+- **Rotation des écrans** — `!vertical`, `!envers` (ou les boutons de l'onglet GIF) font tourner l'écran de tous ceux qui ont l'app ouverte… **et qui l'ont autorisé** dans Réglages. Retour automatique après 10 s (30 s avec `!long`), `!horizontal` / `!clear` / la fermeture de l'app remettent l'écran droit, et un redémarrage aussi
 - **Historique des overlays** — les 200 derniers affichages sont conservés, et chacun peut être rejoué sur ton écran
 - **Connexion automatique & lancement avec Windows** — FileScreen peut démarrer avec la session, réduit dans la zone de notification, et se connecter tout seul au bot
 - **Statut de connexion fiable** — en cas de problème (token invalide, intent manquant, salon introuvable), l'onglet Connexion explique quoi corriger
@@ -40,7 +41,9 @@ Les commandes s'écrivent directement dans le message Discord, avec le lien ou t
 | `!muet` | Coupe le son |
 | `!long` | Durée étendue (30 s) |
 | `!flash` | Durée très courte (1 s) |
-| `!clear` | Efface l'overlay en cours et vide la file d'attente |
+| `!clear` | Efface l'overlay en cours, vide la file d'attente et remet l'écran droit |
+| `!vertical` `!envers` `!rotation 270` | Tourne l'écran (chez ceux qui l'autorisent, retour auto 10 s / 30 s avec `!long`) |
+| `!horizontal` | Remet l'écran droit |
 
 **Exemples :**
 ```

@@ -20,7 +20,8 @@ FileScreen v2.6.0
 - v2.6: onglet GIF (tendances, recherche Tenor, suggestions, favoris, recents, apercus animes,
   fenetre d'envoi avec cible/animation/taille/effets/duree/legende, envoi sur Discord par le bot
   avec le vrai expediteur, test sur son ecran), libelles complets dans la barre laterale,
-  notifications toast, bouton Rejouer dans l'historique
+  notifications toast, bouton Rejouer dans l'historique ; rotation des ecrans (!vertical, !envers,
+  !horizontal) chez ceux qui l'autorisent, retour automatique, boutons dans l'onglet GIF
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
@@ -213,6 +214,7 @@ DEFAULT_CONFIG = {
     "auto_update_check": True,
     "auto_connect": True,          # connexion au bot dès le lancement
     "start_with_windows": False,   # lancement automatique à l'ouverture de session
+    "allow_screen_rotation": False,  # les autres peuvent tourner MON écran (!vertical…)
 }
 # Clés « précieuses » : jamais écrasées par une valeur vide venue d'un fichier abîmé
 _PRECIOUS_KEYS = ("token", "channel_id", "username")
@@ -2296,6 +2298,139 @@ def _emoji_only_url(text):
     return f"https://cdn.discordapp.com/emojis/{m.group(3)}.{ext}?size=256&quality=lossless"
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  ROTATION DES ÉCRANS  (!vertical  !envers  !horizontal  !rotation 90|180|270)
+#  Garde-fous : option à activer par chaque utilisateur (désactivée par défaut),
+#  retour automatique (10 s, 30 s avec !long), retour à la fermeture de l'app,
+#  changement « dynamique » jamais enregistré (un redémarrage remet tout droit).
+# ══════════════════════════════════════════════════════════════════════════════
+SCREEN_ROTATION_S      = 10
+SCREEN_ROTATION_LONG_S = 30
+_ROT_RE = re.compile(r'(?<!\S)!(vertical|envers|horizontal|rotation\s*(0|90|180|270))(?![\w-])', re.I)
+_rotation_state = {"orig": None, "timer": None}
+_rotation_lock  = threading.Lock()
+
+if sys.platform == "win32":
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    class _DEVMODEW(_ct.Structure):
+        _fields_ = [
+            ("dmDeviceName", _wt.WCHAR * 32), ("dmSpecVersion", _wt.WORD),
+            ("dmDriverVersion", _wt.WORD), ("dmSize", _wt.WORD), ("dmDriverExtra", _wt.WORD),
+            ("dmFields", _wt.DWORD), ("dmPositionX", _wt.LONG), ("dmPositionY", _wt.LONG),
+            ("dmDisplayOrientation", _wt.DWORD), ("dmDisplayFixedOutput", _wt.DWORD),
+            ("dmColor", _wt.SHORT), ("dmDuplex", _wt.SHORT), ("dmYResolution", _wt.SHORT),
+            ("dmTTOption", _wt.SHORT), ("dmCollate", _wt.SHORT), ("dmFormName", _wt.WCHAR * 32),
+            ("dmLogPixels", _wt.WORD), ("dmBitsPerPel", _wt.DWORD), ("dmPelsWidth", _wt.DWORD),
+            ("dmPelsHeight", _wt.DWORD), ("dmDisplayFlags", _wt.DWORD),
+            ("dmDisplayFrequency", _wt.DWORD), ("dmICMMethod", _wt.DWORD),
+            ("dmICMIntent", _wt.DWORD), ("dmMediaType", _wt.DWORD), ("dmDitherType", _wt.DWORD),
+            ("dmReserved1", _wt.DWORD), ("dmReserved2", _wt.DWORD),
+            ("dmPanningWidth", _wt.DWORD), ("dmPanningHeight", _wt.DWORD),
+        ]
+
+    class _DISPLAY_DEVICEW(_ct.Structure):
+        _fields_ = [("cb", _wt.DWORD), ("DeviceName", _wt.WCHAR * 32),
+                    ("DeviceString", _wt.WCHAR * 128), ("StateFlags", _wt.DWORD),
+                    ("DeviceID", _wt.WCHAR * 128), ("DeviceKey", _wt.WCHAR * 128)]
+
+def _display_devices():
+    """Noms des écrans branchés au bureau (\\\\.\\DISPLAY1…)."""
+    out, i = [], 0
+    while True:
+        dd = _DISPLAY_DEVICEW(); dd.cb = _ct.sizeof(dd)
+        if not _ct.windll.user32.EnumDisplayDevicesW(None, i, _ct.byref(dd), 0):
+            break
+        if dd.StateFlags & 0x1:            # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+            out.append(dd.DeviceName)
+        i += 1
+    return out
+
+def _current_mode(name):
+    dm = _DEVMODEW(); dm.dmSize = _ct.sizeof(dm)
+    if not _ct.windll.user32.EnumDisplaySettingsW(name, -1, _ct.byref(dm)):  # ENUM_CURRENT_SETTINGS
+        raise OSError(f"mode d'affichage illisible pour {name}")
+    return dm
+
+def _set_orientation(name, orient, test=False):
+    """orient : 0 = normal, 1 = 90°, 2 = 180°, 3 = 270°. True si accepté."""
+    dm = _current_mode(name)
+    if (dm.dmDisplayOrientation % 2) != (orient % 2):
+        dm.dmPelsWidth, dm.dmPelsHeight = dm.dmPelsHeight, dm.dmPelsWidth
+    dm.dmDisplayOrientation = orient
+    dm.dmFields = 0x80 | 0x80000 | 0x100000   # DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT
+    # flags 0 = changement dynamique NON enregistré ; 2 = CDS_TEST (vérifie sans appliquer)
+    res = _ct.windll.user32.ChangeDisplaySettingsExW(name, _ct.byref(dm), None, 2 if test else 0, None)
+    return res == 0                            # DISP_CHANGE_SUCCESSFUL
+
+def parse_rotation(text):
+    """Angle demandé par le message (0, 90, 180, 270) ou None."""
+    m = _ROT_RE.search(text or "")
+    if not m:
+        return None
+    word = m.group(1).lower()
+    if word == "vertical":   return 90
+    if word == "envers":     return 180
+    if word == "horizontal": return 0
+    return int(m.group(2))
+
+def restore_screens():
+    """Remet chaque écran dans son orientation d'origine."""
+    with _rotation_lock:
+        t = _rotation_state["timer"]
+        if t is not None:
+            t.cancel()
+        _rotation_state["timer"] = None
+        orig, _rotation_state["orig"] = _rotation_state["orig"], None
+    if not orig:
+        return False
+    for name, o in orig.items():
+        try:
+            _set_orientation(name, o)
+        except Exception as e:
+            log(f"[ECRAN] Restauration impossible ({name}) : {e}")
+    log("[ECRAN] Orientation d'origine rétablie")
+    return True
+
+def rotate_screens(angle, seconds=SCREEN_ROTATION_S):
+    """Tourne tous les écrans de `angle` degrés, puis les rétablit après `seconds`."""
+    if sys.platform != "win32":
+        return []
+    if angle == 0:
+        restore_screens()
+        return []
+    orient = {90: 1, 180: 2, 270: 3}[angle]
+    seconds = max(1, min(int(seconds), SCREEN_ROTATION_LONG_S))
+    with _rotation_lock:
+        devs = _display_devices()
+        if _rotation_state["orig"] is None:      # mémorise l'état AVANT la 1re rotation
+            _rotation_state["orig"] = {d: _current_mode(d).dmDisplayOrientation for d in devs}
+        done = []
+        for d in devs:
+            try:
+                if _set_orientation(d, orient):
+                    done.append(d)
+            except Exception as e:
+                log(f"[ECRAN] Rotation impossible ({d}) : {e}")
+        if _rotation_state["timer"] is not None:
+            _rotation_state["timer"].cancel()
+        t = threading.Timer(seconds, restore_screens); t.daemon = True; t.start()
+        _rotation_state["timer"] = t
+    log(f"[ECRAN] Rotation {angle}° pour {seconds}s sur {len(done)} écran(s)")
+    return done
+
+import atexit as _atexit
+_atexit.register(restore_screens)   # jamais d'écran laissé tourné à la fermeture
+
+def build_rotation_message(angle, target="", long=False, sender=""):
+    word = {90: "!vertical", 180: "!envers", 0: "!horizontal"}.get(angle, f"!rotation {angle}")
+    parts = ["@" + t.strip().lstrip("@") for t in re.split(r"[\s,;]+", target or "") if t.strip().lstrip("@")]
+    parts.append(word)
+    if long and angle:
+        parts.append("!long")
+    return f"{' '.join(parts)}\n-# 🎞 {(sender or 'Quelqu’un').strip()[:40]} via FileScreen"
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  CATALOGUE GIF (onglet « GIF ») : tendances + recherche Tenor, sans clé API
 # ══════════════════════════════════════════════════════════════════════════════
 _GIF_CATALOG_TTL   = 600          # cache des résultats (s)
@@ -2508,6 +2643,8 @@ def start_bot(token, cfg, on_status=None):
                     return
                 if cmd == "!clear":
                     clear_overlay()
+                    if _rotation_state["orig"]:
+                        threading.Thread(target=restore_screens, daemon=True).start()
                     log("[BOT] Clear : queue videe")
                     return
 
@@ -2526,6 +2663,24 @@ def start_bot(token, cfg, on_status=None):
 
             # Les <@id> du message sont toujours présents dans message.mentions
             mention_map = {str(u.id): u.display_name.lower() for u in message.mentions}
+
+            # ── Rotation des écrans (!vertical / !envers / !horizontal) ────
+            angle = parse_rotation(msg_text)
+            if angle is not None:
+                targets = parse_commands(msg_text, mention_map)[0]
+                me = bot_config.get("username", "").strip().lower()
+                if targets and me not in targets:
+                    log(f"[ECRAN] Rotation ignorée (cible : {targets})"); return
+                if angle == 0:
+                    threading.Thread(target=restore_screens, daemon=True).start(); return
+                if not bot_config.get("allow_screen_rotation", False):
+                    log(f"[ECRAN] Rotation demandée par {author} refusée : option désactivée"); return
+                secs = SCREEN_ROTATION_LONG_S if re.search(r'!long\b', msg_text) else SCREEN_ROTATION_S
+                threading.Thread(target=rotate_screens, args=(angle, secs), daemon=True).start()
+                overlay_instance.show({"type": "text", "author": author, "avatar_url": avatar_url,
+                                       "text": f"🔄 Écran tourné ! Retour automatique dans {secs} s",
+                                       "sent_timestamp": sent_ts, "mention_map": {}}, bot_config)
+                return
 
             def _push(payload):
                 payload["sent_timestamp"] = sent_ts
@@ -2965,6 +3120,7 @@ def _build_memedrop_app_class():
                 menu = pystray.Menu(
                     pystray.MenuItem("Ouvrir FileScreen", self._show_from_tray, default=True),
                     pystray.MenuItem("Effacer l'écran", lambda icon=None, item=None: clear_overlay()),
+                    pystray.MenuItem("Rétablir l'orientation de l'écran", lambda icon=None, item=None: restore_screens()),
                     pystray.Menu.SEPARATOR,
                     pystray.MenuItem("Quitter", self._quit_app),
                 )
@@ -2986,6 +3142,8 @@ def _build_memedrop_app_class():
             self.after(0, self.lift)
 
         def _quit_app(self, icon=None, item=None):
+            try: restore_screens()
+            except Exception: pass
             if self._tray_icon:
                 try:
                     self._tray_icon.stop()
@@ -3434,6 +3592,22 @@ def _build_memedrop_app_class():
                 sw_cv.configure(cursor="hand2")
                 self._swatch_btns[col_hex] = sw_cv
 
+            # ── ROTATION DE L'ÉCRAN ────────────────────────────────────────
+            self._section("ROTATION DE L'ÉCRAN")
+            card_rot = self._card()
+            self._sw_rotation = self._switch_row(
+                card_rot, "Autoriser la rotation de mon écran",
+                self.config_data.get("allow_screen_rotation", False),
+                f"Les autres pourront le tourner · retour auto en {SCREEN_ROTATION_S} s",
+                on_change=self._toggle_rotation_allowed)
+            self._divider(card_rot)
+            rot_row = self._row(card_rot, "Essayer sur mon écran", "Tourne ton écran 3 secondes")
+            ctk.CTkButton(rot_row, text="↻ Tester", width=90, height=30, corner_radius=8,
+                          fg_color=C_CARD2, hover_color=C_BORD, font=(_FONT, 11),
+                          command=lambda: threading.Thread(target=rotate_screens, args=(90, 3),
+                                                           daemon=True).start()
+                          ).pack(side="right", padx=14)
+
             # ── DÉMARRAGE ──────────────────────────────────────────────────
             self._section("DÉMARRAGE")
             card_start = self._card()
@@ -3808,6 +3982,17 @@ def _build_memedrop_app_class():
                 ("#nb",       "Noir et blanc"),
             ], color=C_RED)
 
+            self._section("ÉCRANS")
+            _cmd_card(None, [
+                ("!vertical",   "Tourne l'écran à 90°"),
+                ("!envers",     "Met l'écran à l'envers"),
+                ("!horizontal", "Remet l'écran droit"),
+                ("!rotation 270", "Angle au choix : 90, 180, 270"),
+            ])
+            tk.Label(self._content, text=f"   Uniquement chez ceux qui l'autorisent (Réglages) · retour auto "
+                                         f"après {SCREEN_ROTATION_S} s ({SCREEN_ROTATION_LONG_S} s avec !long)",
+                     font=(_FONT, 9), fg=C_MUTED, bg=C_BG, anchor="w").pack(fill="x", padx=18)
+
             self._section("SON & DURÉE")
             _cmd_card(None, [
                 ("!fort",  "Son à fond peu importe le volume"),
@@ -4181,6 +4366,15 @@ def _build_memedrop_app_class():
             bot_config.update(self.config_data)
             log("[CONFIG] Réglages auto-sauvegardés")
 
+        def _toggle_rotation_allowed(self):
+            allowed = self._sw_rotation.get() == 1
+            self.config_data["allow_screen_rotation"] = allowed
+            save_config(self.config_data)
+            global bot_config
+            bot_config["allow_screen_rotation"] = allowed
+            log(f"[ECRAN] Rotation autorisée : {'oui' if allowed else 'non'}")
+            self._toast("Rotation de ton écran autorisée 🔄" if allowed else "Rotation de ton écran désactivée")
+
         def _toggle_start_with_windows(self):
             want = self._sw_winstart.get() == 1
             try:
@@ -4272,6 +4466,28 @@ def _build_memedrop_app_class():
             self._gif_hint.pack(fill="x", padx=22, pady=(4, 0))
             self._gif_update_hint()
 
+            # ── Tourner les écrans des autres ──────────────────────────────
+            rc = self._card(pady=(8, 2))
+            rr = tk.Frame(rc, bg=C_CARD); rr.pack(fill="x", padx=14, pady=(10, 4))
+            tk.Label(rr, text="🔄  Tourner les écrans", font=(_FONT, 11, "bold"),
+                     fg=C_TEXT, bg=C_CARD).pack(side="left")
+            self._rot_long = ctk.CTkCheckBox(rr, text=f"{SCREEN_ROTATION_LONG_S} s", width=10,
+                                             font=(_FONT, 10), fg_color=C_RED, hover_color=C_RED_H,
+                                             border_color=C_BORD, checkbox_width=16, checkbox_height=16)
+            self._rot_long.pack(side="right")
+            self._rot_target = ctk.CTkEntry(rr, placeholder_text="Tout le monde (ou @pseudo)", width=170,
+                                            height=28, fg_color=C_CARD2, border_color=C_BORD, font=(_FONT, 10))
+            self._rot_target.pack(side="right", padx=(0, 10))
+            rb = tk.Frame(rc, bg=C_CARD); rb.pack(fill="x", padx=14, pady=(2, 10))
+            for txt, ang in (("↻  Vertical", 90), ("⇅  À l'envers", 180), ("⇆  Rétablir", 0)):
+                ctk.CTkButton(rb, text=txt, height=32, corner_radius=10,
+                              fg_color=C_CARD2 if ang == 0 else C_RED,
+                              hover_color=C_BORD if ang == 0 else C_RED_H, font=(_FONT, 11, "bold"),
+                              command=lambda a=ang: self._send_rotation(a)
+                              ).pack(side="left", fill="x", expand=True, padx=(0 if ang == 90 else 6, 0))
+            tk.Label(rc, text="Seulement chez ceux qui l'ont autorisé (Réglages) · retour automatique",
+                     font=(_FONT, 8), fg=C_MUTED, bg=C_CARD, anchor="w").pack(fill="x", padx=14, pady=(0, 8))
+
             # ── Titre + grille ─────────────────────────────────────────────
             self._gif_title = tk.Label(self._content, text="", font=(_FONT, 10, "bold"),
                                        bg=C_BG, fg=C_SUB, anchor="w")
@@ -4280,6 +4496,18 @@ def _build_memedrop_app_class():
             self._gif_grid.pack(fill="x", padx=16, pady=(0, 16))
             mode = getattr(self, "_gif_mode", ("trending", ""))
             self._gif_show(*mode, gen=gen)
+
+        def _send_rotation(self, angle):
+            if getattr(self, "bot_state", "off") != "on":
+                self._toast("Connecte le bot pour tourner les écrans", error=True); return
+            msg = build_rotation_message(angle, self._rot_target.get(), self._rot_long.get() == 1,
+                                         self.config_data.get("username", ""))
+            def _work():
+                ok, info = send_to_discord(msg)
+                txt = ("Écrans rétablis ⇆" if angle == 0 else "Écrans tournés 🔄") if ok else info
+                try: self.after(0, lambda: self._toast(txt, error=not ok))
+                except Exception: pass
+            threading.Thread(target=_work, daemon=True).start()
 
         def _gif_search(self):
             q = self._gif_entry.get().strip()
