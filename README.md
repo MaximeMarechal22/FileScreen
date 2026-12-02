@@ -6,6 +6,8 @@
 
 ## Fonctionnalités
 
+- **Onglet GIF** — parcours les GIF tendance, recherche (« bravo », « mdr »…), garde tes favoris ⭐, et envoie un GIF dans le salon en un clic : choisis la cible, l'animation, la taille, les effets, la durée et une légende. Tout le monde le voit en overlay, avec ton pseudo. Tu peux aussi le tester sur ton écran avant
+
 - **Overlay en temps réel** — un bot Discord écoute un salon et affiche le média sur l'écran de l'hôte
 - **Images & vidéos** — lecture via ffmpeg embarqué (pas d'installation séparée requise)
 - **Tous les GIF Discord** — pièces jointes, GIF du sélecteur Discord (Tenor), Giphy, liens directs, GIF au format vidéo (gifv/mp4, Imgur…), stickers animés, emojis animés envoyés seuls, WebP/PNG animés. Toutes les commandes (`@pseudo`, animations, `#modif`, `!long`…) s'appliquent aussi aux GIF, qui sont joués au moins une fois en entier
@@ -14,7 +16,7 @@
 - **Ciblage par pseudo** — un overlay peut ne s'afficher que pour un utilisateur précis (`@pseudo`)
 - **Son d'annonce** — bip sonore configurable à l'arrivée d'un overlay
 - **Couleur d'accent personnalisable** — interface adaptée à ta charte
-- **Historique des overlays** — les 200 derniers affichages sont conservés
+- **Historique des overlays** — les 200 derniers affichages sont conservés, et chacun peut être rejoué sur ton écran
 - **Connexion automatique & lancement avec Windows** — FileScreen peut démarrer avec la session, réduit dans la zone de notification, et se connecter tout seul au bot
 - **Statut de connexion fiable** — en cas de problème (token invalide, intent manquant, salon introuvable), l'onglet Connexion explique quoi corriger
 - **Vidéos fluides** — lecture synchronisée avec le son, jouées en entier jusqu'à 60 s (3 min avec `!long`, 1 s avec `!flash`)
@@ -59,7 +61,7 @@ https://tenor.com/view/... @alice !spin #grand #miroir
    - l'**ID du salon** à écouter
    - ton **pseudo** (pour le ciblage `@pseudo`)
 
-> Le bot Discord doit avoir les permissions **Voir le salon** et **Lire l'historique des messages** sur le salon configuré.
+> Le bot Discord doit avoir les permissions **Voir le salon**, **Lire l'historique des messages** et **Envoyer des messages** (pour l'onglet GIF) sur le salon configuré.
 > Dans le [portail développeur Discord](https://discord.com/developers/applications), onglet **Bot**, active **Message Content Intent** (les autres intents privilégiés ne sont pas nécessaires).
 >
 > Astuce : pour l'ID du salon, active le mode développeur de Discord puis clic droit sur le salon › **Copier l'identifiant** (un lien de salon collé est aussi accepté).
