@@ -24,10 +24,12 @@ FileScreen v2.7.0
   !horizontal) chez ceux qui l'autorisent, retour automatique, boutons dans l'onglet GIF
 - v2.7: bot + salon pre-configures (l'app se connecte seule, rien a saisir), rotation
   autorisee par defaut (desactivable, retour auto), restauration multi-ecrans fiabilisee
+- v2.7.1: GIF du selecteur Discord (Klipy…) affiches au lieu du texte du lien (attente de
+  l'embed ajoute apres coup), liens de pieces jointes Discord expires rafraichis
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.7.0"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.7.1"   # ← à incrémenter à chaque release publiée sur GitHub
 # URL de l'API GitHub Releases
 _GITHUB_API_URL = "https://api.github.com/repos/MaximeMarechal22/FileScreen/releases/latest"
 
@@ -2239,6 +2241,7 @@ overlay_instance = Overlay()
 bot_config = {}
 
 GIF_EXTS   = {".gif"}
+_DISCORD_CDN_RE = re.compile(r'https?://(?:cdn|media)\.discordapp\.(?:com|net)/(?:ephemeral-)?attachments/', re.I)
 IMAGE_EXTS = {".png",".jpg",".jpeg",".gif",".webp",".jfif",".bmp",".tiff",".tif",".avif",".heic",".ico",".ppm",".pgm"}
 VIDEO_EXTS = {".mp4",".mov",".webm",".mkv",".avi"}
 
@@ -2659,6 +2662,21 @@ def start_bot(token, cfg, on_status=None):
             else:
                 _status("on", f"Connecté en tant que {self.user} — #{getattr(ch, 'name', ch_id)}")
 
+        async def _refresh_cdn_url(self, url):
+            """Les liens de pièces jointes Discord expirent (404 sans ex=/is=/hm=) :
+            on demande à Discord une URL signée fraîche pour le même fichier."""
+            try:
+                data = await self.http.request(
+                    discord.http.Route("POST", "/attachments/refresh-urls"),
+                    json={"attachment_urls": [url]})
+                fresh = ((data or {}).get("refreshed_urls") or [{}])[0].get("refreshed")
+                if fresh:
+                    log("[BOT] Lien de pièce jointe Discord rafraîchi")
+                    return fresh
+            except Exception as e:
+                log(f"[BOT] Rafraîchissement du lien impossible : {e}")
+            return url
+
         async def on_message(self, message):
             ch_id_check = bot_config.get("channel_id", "").strip()
             if ch_id_check and str(message.channel.id) == ch_id_check:
@@ -2748,40 +2766,47 @@ def start_bot(token, cfg, on_status=None):
                 if st_url:
                     _push_media("gif" if "gif" in fmt else "image", st_url); return
 
-            # ── 3. Embeds Discord (gifv = GIF du sélecteur, Tenor, Giphy, Imgur…) ─
-            for emb in message.embeds:
-                emb_type = (emb.type or "").lower()
-                emb_url  = str(emb.url or "")
-                vid_url  = ""
-                if emb.video:
-                    vid_url = str(emb.video.proxy_url or emb.video.url or "")
-                thumb = str(emb.thumbnail.url) if (emb.thumbnail and emb.thumbnail.url) else ""
-                if emb_type == "gifv":
-                    gif_url = None
-                    if _url_ext(emb_url) == ".gif":
-                        gif_url = emb_url
-                    elif _is_tenor(emb_url):
-                        gif_url = await loop.run_in_executor(None, _resolve_tenor_gif, emb_url)
-                    elif _is_giphy(emb_url):
-                        gif_url = _giphy_gif_url(emb_url)
-                    if not gif_url and _url_ext(thumb) == ".gif":
-                        gif_url = thumb
-                    if gif_url:
-                        _push_media("gif", gif_url); return
-                    if vid_url:        # GIF au format vidéo : joué en boucle, sans son
-                        _push_media("gifv", vid_url); return
-                    if thumb or emb_url:
-                        _push_media("image", thumb or emb_url); return
-                elif emb_type == "image":
-                    img_u = thumb or (str(emb.image.url) if (emb.image and emb.image.url) else "")
-                    if img_u:
-                        _push_media("gif" if _url_ext(img_u) in GIF_EXTS else "image", img_u); return
+            # ── 3. Embeds Discord (gifv = GIF du sélecteur, Tenor, Giphy, Klipy, Imgur…) ─
+            async def _from_embeds(embeds):
+                for emb in embeds:
+                    emb_type = (emb.type or "").lower()
+                    emb_url  = str(emb.url or "")
+                    vid_url  = ""
+                    if emb.video:
+                        vid_url = str(emb.video.proxy_url or emb.video.url or "")
+                    thumb = str(emb.thumbnail.url) if (emb.thumbnail and emb.thumbnail.url) else ""
+                    if emb_type == "gifv":
+                        gif_url = None
+                        if _url_ext(emb_url) == ".gif":
+                            gif_url = emb_url
+                        elif _is_tenor(emb_url):
+                            gif_url = await loop.run_in_executor(None, _resolve_tenor_gif, emb_url)
+                        elif _is_giphy(emb_url):
+                            gif_url = _giphy_gif_url(emb_url)
+                        if not gif_url and _url_ext(thumb) == ".gif":
+                            gif_url = thumb
+                        if gif_url:
+                            _push_media("gif", gif_url); return True
+                        if vid_url:        # GIF au format vidéo : joué en boucle, sans son
+                            _push_media("gifv", vid_url); return True
+                        if thumb or emb_url:
+                            _push_media("image", thumb or emb_url); return True
+                    elif emb_type == "image":
+                        img_u = thumb or (str(emb.image.url) if (emb.image and emb.image.url) else "")
+                        if img_u:
+                            _push_media("gif" if _url_ext(img_u) in GIF_EXTS else "image", img_u); return True
+                return False
+
+            if await _from_embeds(message.embeds):
+                return
 
             # ── 4. Liens dans le texte ─────────────────────────────────────
             # (Discord ajoute souvent l'embed Tenor/Giphy APRÈS l'envoi du message :
             #  on résout donc aussi les liens directement.)
             for url in _URL_RE.findall(msg_text):
                 url = url.rstrip(".,!?)>")
+                if _DISCORD_CDN_RE.search(url) and "ex=" not in url:
+                    url = await self._refresh_cdn_url(url)
                 ext = _url_ext(url)
                 gif_site = _is_tenor(url) or _is_giphy(url)
                 if ext in GIF_EXTS:
@@ -2819,6 +2844,22 @@ def start_bot(token, cfg, on_status=None):
                         if res:
                             _push_media(res[0], res[1]); return
                 except Exception: pass
+
+            # ── 4 bis. Lien non résolu : Discord ajoute l'embed (Klipy, Tenor…) quelques
+            # secondes APRÈS le message, et Klipy refuse la lecture directe de ses pages
+            # (403). On relit le message jusqu'à ce que l'embed apparaisse.
+            if _URL_RE.search(msg_text) and not message.attachments:
+                for delay in (1.0, 1.5, 2.0, 2.5):
+                    await asyncio.sleep(delay)
+                    try:
+                        fresh = await message.channel.fetch_message(message.id)
+                    except Exception as e:
+                        log(f"[BOT] Relecture du message impossible : {e}"); break
+                    if fresh.embeds:
+                        if await _from_embeds(fresh.embeds):
+                            log("[BOT] Média trouvé dans l'embed ajouté après coup")
+                            return
+                        break          # embed présent mais sans média (site, vidéo…)
 
             # ── 5. Emoji personnalisé (animé ou non) envoyé seul ───────────
             emoji_url = _emoji_only_url(msg_text)
