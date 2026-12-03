@@ -25,7 +25,8 @@ FileScreen v2.7.0
 - v2.7: bot + salon pre-configures (l'app se connecte seule, rien a saisir), rotation
   autorisee par defaut (desactivable, retour auto), restauration multi-ecrans fiabilisee
 - v2.7.1: GIF du selecteur Discord (Klipy…) affiches au lieu du texte du lien (attente de
-  l'embed ajoute apres coup), liens de pieces jointes Discord expires rafraichis
+  l'embed ajoute apres coup), liens de pieces jointes Discord expires rafraichis,
+  defilement a la molette deux fois plus rapide
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
@@ -3423,7 +3424,7 @@ def _build_memedrop_app_class():
                         if isinstance(child, tk.Canvas):
                             canvas = child; break
                 if canvas:
-                    canvas.yview_scroll(int(-1*(event.delta/120)) * 8, "units")
+                    canvas.yview_scroll(int(-1*(event.delta/120)) * 16, "units")   # x2 (v2.7.1)
             self.bind_all("<MouseWheel>", _on_mousewheel)
             # Premier lancement (pas de token) : onglet Connexion ; sinon les GIF
             self._switch_tab("GIF" if self.config_data.get("token", "").strip() else "Connexion")
