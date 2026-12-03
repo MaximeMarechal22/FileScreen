@@ -26,7 +26,9 @@ FileScreen v2.7.0
   autorisee par defaut (desactivable, retour auto), restauration multi-ecrans fiabilisee
 - v2.7.1: GIF du selecteur Discord (Klipy…) affiches au lieu du texte du lien (attente de
   l'embed ajoute apres coup), liens de pieces jointes Discord expires rafraichis,
-  defilement a la molette deux fois plus rapide
+  defilement a la molette deux fois plus rapide, nouveaux effets !bounce (rebonds sur les
+  bords), !boomerang, !saute, !orbite ; !yeet / !bounce sur tous les ecrans (#2ecrans /
+  #1ecran, reglage par defaut dans Reglages, choix « Ecrans » dans la fenetre d'envoi)
 """
 
 # ── Version de l'application ───────────────────────────────────────────────
@@ -44,6 +46,8 @@ import os
 import io
 import re
 import random
+import math
+import ctypes
 import queue as _queue
 import subprocess
 import shutil
@@ -229,6 +233,7 @@ DEFAULT_CONFIG = {
     "auto_connect": True,          # connexion au bot dès le lancement
     "start_with_windows": False,   # lancement automatique à l'ouverture de session
     "allow_screen_rotation": True,   # par défaut : les autres peuvent tourner MON écran
+    "effects_all_screens": True,     # yeet / bounce / boomerang traversent tous mes écrans
                                      # (sécurisé : retour auto, désactivable dans Réglages)
 }
 # Clés « précieuses » : jamais écrasées par une valeur vide venue d'un fichier abîmé
@@ -698,15 +703,18 @@ def _play_announce_sound(volume_pct):
 #  Syntaxe supportée dans le message Discord :
 #    @pseudo          → ciblage (tout le monde si absent)
 #    ![anim]          → animation d'entrée : chute, spin, glitch, tremble,
-#                                             zoom, yeet, fondu
+#                                             zoom, yeet, fondu, flou, bounce,
+#                                             boomerang, saute, orbite
+#    #2ecrans #1ecran → yeet / bounce / boomerang sur tous les écrans ou le principal
 #    #modif           → modificateur visuel : grand, petit, retourne, miroir,
 #                                              nb
 #    !fort  !muet     → volume override
 #    !long  !flash    → durée override
 # ══════════════════════════════════════════════════════════════════════════════
 
-ANIMATIONS = {"chute", "spin", "glitch", "tremble", "zoom", "yeet", "fondu", "flou"}
-MODIFIERS  = {"grand", "petit", "retourne", "miroir", "nb"}
+ANIMATIONS = {"chute", "spin", "glitch", "tremble", "zoom", "yeet", "fondu", "flou",
+              "bounce", "boomerang", "saute", "orbite"}
+MODIFIERS  = {"grand", "petit", "retourne", "miroir", "nb", "2ecrans", "1ecran"}
 
 def parse_commands(raw_text, mention_map=None):
     """
@@ -1350,14 +1358,56 @@ def _anim_tremble(win, cv, img_id, x_final, y_final, cw, ch, on_done=None):
     win.geometry(f"{cw}x{ch}+{x_final}+{y_final}")
     win.after(30, _step)
 
-def _anim_yeet(win, cv, img_id, x_final, y_final, cw, ch, sw, sh, on_done=None):
-    """Traverse l'écran en diagonale depuis un côté jusqu'à l'autre."""
-    # départ depuis gauche hors écran, cible milieu, puis sort à droite
-    x = [float(-cw)]
-    y = [float(random.randint(50, max(51, sh - ch - 50)))]
-    vx = (sw + cw) / 22.0
-    vy = (y_final - y[0]) / 22.0
-    step_n = [0]; TOTAL = 22
+def _monitor_rects():
+    """Rectangles (gauche, haut, droite, bas) de chaque écran, en pixels Tk."""
+    rects = []
+    try:
+        from ctypes import wintypes
+        proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                   ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+        def _cb(_h, _dc, r, _lp):
+            rc = r.contents
+            rects.append((rc.left, rc.top, rc.right, rc.bottom))
+            return True
+        cb = proto(_cb)
+        ctypes.windll.user32.EnumDisplayMonitors(None, None, cb, 0)
+    except Exception as e:
+        log(f"[ECRAN] Liste des écrans indisponible : {e}")
+    return rects
+
+def _effect_area(mods, config, sw, sh):
+    """Zone (x, y, largeur, hauteur) parcourue par yeet / bounce / boomerang.
+    #1ecran -> écran principal ; #2ecrans -> tous les écrans ; sinon le réglage
+    « effects_all_screens » de CELUI QUI REÇOIT (activé par défaut)."""
+    mods = set(mods or ())
+    primary = (0, 0, sw, sh)
+    if "1ecran" in mods:
+        return primary
+    if "2ecrans" not in mods and not (config or {}).get("effects_all_screens", True):
+        return primary
+    rects = _monitor_rects()
+    if len(rects) < 2:
+        return primary
+    left  = min(r[0] for r in rects); right  = max(r[2] for r in rects)
+    top   = max(r[1] for r in rects); bottom = min(r[3] for r in rects)
+    if bottom - top < 300:   # écrans très décalés : bande commune trop fine
+        top = min(r[1] for r in rects); bottom = max(r[3] for r in rects)
+    return (left, top, right - left, bottom - top)
+
+def _geo(win, cw, ch, x, y):
+    win.geometry(f"{cw}x{ch}+{int(x)}+{int(y)}")   # x/y négatifs (écran à gauche) acceptés
+
+def _anim_yeet(win, cv, img_id, x_final, y_final, cw, ch, sw, sh, on_done=None, area=None):
+    """Traverse la zone (un ou tous les écrans) en diagonale, de gauche à droite."""
+    ax, ay, aw, ah = area or (0, 0, sw, sh)
+    y_lo, y_hi = ay + 50, max(ay + 51, ay + ah - ch - 50)
+    x = [float(ax - cw)]
+    y = [float(random.randint(int(y_lo), int(y_hi)))]
+    speed = (sw + cw) / 22.0                       # même vitesse qu'avant, par image
+    total = max(22, int(-(-(aw + cw) // speed)))   # plus d'étapes s'il y a 2 écrans
+    vx = (aw + cw) / total
+    vy = (random.randint(int(y_lo), int(y_hi)) - y[0]) / total
+    step_n = [0]
     def _step():
         if not win.winfo_exists():
             if on_done:
@@ -1365,18 +1415,76 @@ def _anim_yeet(win, cv, img_id, x_final, y_final, cw, ch, sw, sh, on_done=None):
                 except Exception: pass
             return
         x[0] += vx; y[0] += vy; step_n[0] += 1
-        win.geometry(f"{cw}x{ch}+{int(x[0])}+{int(y[0])}")
-        if step_n[0] < TOTAL:
+        _geo(win, cw, ch, x[0], y[0])
+        if step_n[0] < total:
             win.after(16, _step)
         else:
             try: win.destroy()
-            except: pass
+            except Exception: pass
             if on_done:
                 try: on_done()
                 except Exception: pass
-    win.geometry(f"{cw}x{ch}+{int(x[0])}+{int(y[0])}")
+    _geo(win, cw, ch, x[0], y[0])
     win.after(16, _step)
 
+def _anim_bounce(win, cw, ch, x0, y0, area, sw):
+    """Rebondit sur les bords de la zone (façon logo DVD) tant que l'overlay est là."""
+    ax, ay, aw, ah = area
+    max_x = ax + max(0, aw - cw); max_y = ay + max(0, ah - ch)
+    sp = max(4.0, sw / 280.0)
+    st = {"x": float(min(max(x0, ax), max_x)), "y": float(min(max(y0, ay), max_y)),
+          "vx": sp * random.choice((-1, 1)), "vy": sp * 0.8 * random.choice((-1, 1))}
+    def _step():
+        if not win.winfo_exists(): return
+        st["x"] += st["vx"]; st["y"] += st["vy"]
+        if st["x"] <= ax or st["x"] >= max_x:
+            st["vx"] = -st["vx"]; st["x"] = min(max(st["x"], ax), max_x)
+        if st["y"] <= ay or st["y"] >= max_y:
+            st["vy"] = -st["vy"]; st["y"] = min(max(st["y"], ay), max_y)
+        _geo(win, cw, ch, st["x"], st["y"])
+        win.after(16, _step)
+    win.after(16, _step)
+
+def _anim_saute(win, cw, ch, x0, y0):
+    """Sautille sur place tant que l'overlay est là."""
+    h = max(20, min(110, y0 - 10 if y0 > 30 else 60))
+    t0 = time.time()
+    def _step():
+        if not win.winfo_exists(): return
+        ph = ((time.time() - t0) / 0.55) % 1.0
+        _geo(win, cw, ch, x0, y0 - h * 4 * ph * (1 - ph))   # parabole
+        win.after(16, _step)
+    win.after(16, _step)
+
+def _anim_orbite(win, cw, ch, x0, y0, sw, sh):
+    """Tourne en rond autour de sa position tant que l'overlay est là."""
+    r = max(40, min(160, x0 + 0, sw - x0 - cw, y0, sh - y0 - ch, 160))
+    t0 = time.time()
+    def _step():
+        if not win.winfo_exists(): return
+        a = (time.time() - t0) * 2 * math.pi / 2.4
+        _geo(win, cw, ch, x0 + r * math.cos(a) - r, y0 + r * math.sin(a))
+        win.after(16, _step)
+    win.after(16, _step)
+
+def _anim_boomerang(win, cw, ch, x0, y0, area, on_done=None):
+    """File jusqu'au bord droit de la zone puis revient à sa place."""
+    ax, ay, aw, ah = area
+    far = ax + aw - cw // 3
+    dur = 1.1 + 0.4 * (aw / 1920.0)
+    t0 = time.time()
+    def _step():
+        if not win.winfo_exists(): return
+        t = min(1.0, (time.time() - t0) / dur)
+        k = math.sin(math.pi * t)
+        _geo(win, cw, ch, x0 + (far - x0) * k, y0 - 90 * math.sin(2 * math.pi * t))
+        if t < 1.0:
+            win.after(16, _step)
+        else:
+            _geo(win, cw, ch, x0, y0)
+            if on_done: on_done()
+    _geo(win, cw, ch, x0, y0)
+    win.after(16, _step)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  PRÉPARATION + AFFICHAGE OVERLAY
@@ -1649,8 +1757,20 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                         _anim_glitch(win, cv_w, img_id, x, y, cw, ch, base, on_done=_start_bar)
                     elif anim == "tremble":
                         _anim_tremble(win, cv_w, img_id, x, y, cw, ch, on_done=_start_bar)
+                    elif anim == "bounce":
+                        _start_bar()
+                        _anim_bounce(win, cw, ch, x, y, _effect_area(mods, config, sw, sh), sw)
+                    elif anim == "saute":
+                        _start_bar()
+                        _anim_saute(win, cw, ch, x, y)
+                    elif anim == "orbite":
+                        _start_bar()
+                        _anim_orbite(win, cw, ch, x, y, sw, sh)
+                    elif anim == "boomerang":
+                        _anim_boomerang(win, cw, ch, x, y, _effect_area(mods, config, sw, sh), on_done=_start_bar)
                     elif anim == "yeet":
-                        _anim_yeet(win, cv_w, img_id, x, y, cw, ch, sw, sh, on_done=_signal_done)
+                        _anim_yeet(win, cv_w, img_id, x, y, cw, ch, sw, sh, on_done=_signal_done,
+                                   area=_effect_area(mods, config, sw, sh))
                         return  # yeet auto-détruit la fenêtre
                     else:
                         _start_bar()
@@ -1885,9 +2005,21 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                                      frames[0].crop((0, 0, cw, i_h)), on_done=_start_countdown)
                     elif anim == "tremble":
                         _anim_tremble(win, cv_w, img_id, x, y, cw, ch, on_done=_start_countdown)
+                    elif anim == "bounce":
+                        _start_countdown()
+                        _anim_bounce(win, cw, ch, x, y, _effect_area(mods, config, sw, sh), sw)
+                    elif anim == "saute":
+                        _start_countdown()
+                        _anim_saute(win, cw, ch, x, y)
+                    elif anim == "orbite":
+                        _start_countdown()
+                        _anim_orbite(win, cw, ch, x, y, sw, sh)
+                    elif anim == "boomerang":
+                        _anim_boomerang(win, cw, ch, x, y, _effect_area(mods, config, sw, sh), on_done=_start_countdown)
                     elif anim == "yeet":
                         # le GIF continue de s'animer pendant qu'il traverse l'écran
-                        _anim_yeet(win, cv_w, img_id, x, y, cw, ch, sw, sh, on_done=_gif_signal_done)
+                        _anim_yeet(win, cv_w, img_id, x, y, cw, ch, sw, sh, on_done=_gif_signal_done,
+                                   area=_effect_area(mods, config, sw, sh))
                     else:
                         _start_countdown()
 
@@ -2121,9 +2253,21 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                     elif anim == "tremble":
                         _start_play()
                         _anim_tremble(win, cv_w, img_id, x, y, CW, CH)
+                    elif anim == "bounce":
+                        _start_play()
+                        _anim_bounce(win, CW, CH, x, y, _effect_area(mods, config, sw, sh), sw)
+                    elif anim == "saute":
+                        _start_play()
+                        _anim_saute(win, CW, CH, x, y)
+                    elif anim == "orbite":
+                        _start_play()
+                        _anim_orbite(win, CW, CH, x, y, sw, sh)
+                    elif anim == "boomerang":
+                        _anim_boomerang(win, CW, CH, x, y, _effect_area(mods, config, sw, sh), on_done=_start_play)
                     elif anim == "yeet":
                         _start_play()
-                        _anim_yeet(win, cv_w, img_id, x, y, CW, CH, sw, sh, on_done=_finish)
+                        _anim_yeet(win, cv_w, img_id, x, y, CW, CH, sw, sh, on_done=_finish,
+                                   area=_effect_area(mods, config, sw, sh))
                     else:
                         _start_play()
                     log(f"[OVERLAY] Vidéo {CW}x{CH} {fps:.0f} fps, {play_s:.1f}s "
@@ -2202,8 +2346,20 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                                      si.crop((0, 0, sw_, by0)), on_done=_start_bar)
                     elif anim == "tremble":
                         _anim_tremble(win, cv_w, img_id, x, y, sw_, sh_, on_done=_start_bar)
+                    elif anim == "bounce":
+                        _start_bar()
+                        _anim_bounce(win, sw_, sh_, x, y, _effect_area(modifiers, config, sw, sh), sw)
+                    elif anim == "saute":
+                        _start_bar()
+                        _anim_saute(win, sw_, sh_, x, y)
+                    elif anim == "orbite":
+                        _start_bar()
+                        _anim_orbite(win, sw_, sh_, x, y, sw, sh)
+                    elif anim == "boomerang":
+                        _anim_boomerang(win, sw_, sh_, x, y, _effect_area(modifiers, config, sw, sh), on_done=_start_bar)
                     elif anim == "yeet":
-                        _anim_yeet(win, cv_w, img_id, x, y, sw_, sh_, sw, sh, on_done=_signal_done)
+                        _anim_yeet(win, cv_w, img_id, x, y, sw_, sh_, sw, sh, on_done=_signal_done,
+                                   area=_effect_area(modifiers, config, sw, sh))
                         return
                     else:
                         _start_bar()
@@ -3676,6 +3832,15 @@ def _build_memedrop_app_class():
                                                            daemon=True).start()
                           ).pack(side="right", padx=14)
 
+            # ── EFFETS MULTI-ÉCRANS ────────────────────────────────────────
+            self._section("EFFETS SUR PLUSIEURS ÉCRANS")
+            card_fx = self._card()
+            self._sw_fx_all = self._switch_row(
+                card_fx, "Yeet, bounce et boomerang sur tous mes écrans",
+                self.config_data.get("effects_all_screens", True),
+                "Sinon : écran principal · #2ecrans ou #1ecran dans un message pour forcer",
+                on_change=self._toggle_fx_all_screens)
+
             # ── DÉMARRAGE ──────────────────────────────────────────────────
             self._section("DÉMARRAGE")
             card_start = self._card()
@@ -4036,9 +4201,13 @@ def _build_memedrop_app_class():
                 ("!glitch",  "Distorsion RGB à l'apparition"),
                 ("!tremble", "Tremble frénétiquement 1.5s"),
                 ("!zoom",    "Zoom brutal depuis le centre"),
-                ("!yeet",    "Traverse l'écran en diagonale"),
+                ("!yeet",    "Traverse l'écran (tous tes écrans) en diagonale"),
                 ("!fondu",   "Apparition en fondu doux"),
                 ("!flou",    "Flou progressif avant apparition"),
+                ("!bounce",  "Rebondit sur les bords des écrans (logo DVD)"),
+                ("!boomerang", "File jusqu'au bord et revient"),
+                ("!saute",   "Sautille sur place"),
+                ("!orbite",  "Tourne en rond"),
             ])
 
             self._section("MODIFICATEURS   #nom")
@@ -4048,6 +4217,8 @@ def _build_memedrop_app_class():
                 ("#retourne", "Image à l'envers"),
                 ("#miroir",   "Effet miroir horizontal"),
                 ("#nb",       "Noir et blanc"),
+                ("#2ecrans",  "Yeet / bounce sur tous les écrans"),
+                ("#1ecran",   "Yeet / bounce sur l'écran principal seulement"),
             ], color=C_RED)
 
             self._section("ÉCRANS")
@@ -4119,6 +4290,7 @@ def _build_memedrop_app_class():
             _anim_icon  = {
                 "fondu": "🌫", "zoom": "🔍", "chute": "⬇", "spin": "🔄",
                 "glitch": "⚡", "tremble": "📳", "yeet": "🚀", "blur": "🔆",
+                "bounce": "🏀", "boomerang": "🪃", "saute": "🦘", "orbite": "🪐",
             }
 
             def _make_card(entry):
@@ -4442,6 +4614,14 @@ def _build_memedrop_app_class():
             bot_config["allow_screen_rotation"] = allowed
             log(f"[ECRAN] Rotation autorisée : {'oui' if allowed else 'non'}")
             self._toast("Rotation de ton écran autorisée 🔄" if allowed else "Rotation de ton écran désactivée")
+
+        def _toggle_fx_all_screens(self):
+            on = self._sw_fx_all.get() == 1
+            self.config_data["effects_all_screens"] = on
+            save_config(self.config_data)
+            global bot_config
+            bot_config["effects_all_screens"] = on
+            self._toast("Effets sur tous tes écrans 🖥🖥" if on else "Effets sur l'écran principal seulement")
 
         def _toggle_start_with_windows(self):
             want = self._sw_winstart.get() == 1
@@ -4783,7 +4963,7 @@ def _build_memedrop_app_class():
             dlg.title("Envoyer un GIF")
             dlg.configure(fg_color=C_BG)
             dlg.resizable(False, False)
-            W, H = 460, 700
+            W, H = 460, 744
             try:
                 x = self.winfo_rootx() + (self.winfo_width() - W) // 2
                 y = max(0, self.winfo_rooty() + (self.winfo_height() - H) // 2 - 20)
@@ -4849,7 +5029,8 @@ def _build_memedrop_app_class():
             e_target.pack(side="left", fill="x", expand=True)
             tk.Frame(form, bg=C_CARD, height=4).pack()
 
-            anim_labels = ["Aucune", "Chute", "Spin", "Glitch", "Tremble", "Zoom", "Yeet", "Fondu", "Flou"]
+            anim_labels = ["Aucune", "Chute", "Spin", "Glitch", "Tremble", "Zoom", "Yeet", "Fondu", "Flou",
+                           "Bounce", "Boomerang", "Saute", "Orbite"]
             r = _line("Animation")
             m_anim = ctk.CTkOptionMenu(r, values=anim_labels, height=30, width=160,
                                        fg_color=C_CARD2, button_color=C_RED, button_hover_color=C_RED_H,
@@ -4865,6 +5046,9 @@ def _build_memedrop_app_class():
             r = _line("Durée")
             s_dur = ctk.CTkSegmentedButton(r, values=["Flash", "Normale", "Longue"], **seg_kw)
             s_dur.set("Normale"); s_dur.pack(side="left")
+            r = _line("Écrans")
+            s_scr = ctk.CTkSegmentedButton(r, values=["Auto", "Tous", "Principal"], **seg_kw)
+            s_scr.set("Auto"); s_scr.pack(side="left")
 
             r = _line("Effets")
             cb_kw = dict(font=(_FONT, 11), fg_color=C_RED, hover_color=C_RED_H,
@@ -4890,6 +5074,8 @@ def _build_memedrop_app_class():
                 if cb_mir.get(): mods.append("miroir")
                 if cb_ret.get(): mods.append("retourne")
                 if cb_nb.get():  mods.append("nb")
+                scr = {"Tous": "2ecrans", "Principal": "1ecran"}.get(s_scr.get())
+                if scr: mods.append(scr)
                 dur = {"Flash": "flash", "Longue": "long"}.get(s_dur.get(), "")
                 return dict(target=e_target.get(), anim="" if anim == "aucune" else anim,
                             mods=mods, duration=dur, caption=e_cap.get())
@@ -4905,7 +5091,7 @@ def _build_memedrop_app_class():
                     pass
             for w in (e_target, e_cap):
                 w.bind("<KeyRelease>", _refresh_cmd)
-            for w in (m_anim, s_size, s_dur, cb_mir, cb_ret, cb_nb):
+            for w in (m_anim, s_size, s_dur, s_scr, cb_mir, cb_ret, cb_nb):
                 w.configure(command=_refresh_cmd)
             _refresh_cmd()
 
