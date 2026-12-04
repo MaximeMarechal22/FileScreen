@@ -787,23 +787,207 @@ def _play_announce_sound(volume_pct):
     except Exception as e:
         log(f"[SON] bip error: {e}")
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════
+#  REGISTRE DES COMMANDES — source de vérité unique
+#  Alimente : parse_commands (reconnaissance), la réponse de !aide, l'onglet
+#  « Commandes » de l'appli et le tableau du README (python main.py --gen-readme).
+#
+#  Règle des préfixes (celle réellement appliquée par le code) :
+#    !  = comportement / action : contrôle (!skip, !clear), animation d'entrée,
+#         son, durée, rotation de l'écran, aide.
+#    #  = style / apparence du média : taille, retournement, miroir, noir & blanc
+#         (+ #1ecran / #2ecrans qui règlent la zone où voyagent les effets).
+#    @  = destinataire (ciblage par pseudo).
+# ════════════════════════════════════════════════════════
+COMMAND_RULE = ("`!` = comportement / action (animation, son, durée, écran, contrôle) · "
+                "`#` = style / apparence du média (taille, miroir, noir & blanc, zone des effets) · "
+                "`@` = destinataire")
+
+# (identifiant, titre affiché) — l'ordre est celui de l'affichage
+COMMAND_CATEGORIES = [
+    ("aide",          "Aide"),
+    ("controle",      "Contrôle"),
+    ("ciblage",       "Ciblage"),
+    ("animations",    "Animations"),
+    ("modificateurs", "Modificateurs"),
+    ("ecrans",        "Écrans"),
+    ("son",           "Son & durée"),
+]
+
+def _cmd(name, prefix, category, desc, example, aliases=(), arg=""):
+    return {"name": name, "prefix": prefix, "category": category, "desc": desc,
+            "example": example, "aliases": list(aliases), "arg": arg}
+
+COMMANDS = [
+    _cmd("aide",  "!", "aide",     "Affiche cette liste de commandes dans le salon", "!aide", aliases=["help"]),
+    _cmd("skip",  "!", "controle", "Ferme l'affichage en cours, passe au suivant", "!skip"),
+    _cmd("clear", "!", "controle", "Ferme tout, vide la file d'attente et remet l'écran droit", "!clear"),
+    _cmd("pseudo", "@", "ciblage", "Envoie uniquement à ce pseudo (plusieurs @ possibles ; rien = tout le monde)",
+         "@alice @bob image.png"),
+    _cmd("chute",     "!", "animations", "Tombe du haut avec rebond", "!chute photo.png"),
+    _cmd("spin",      "!", "animations", "Arrive en tournant sur lui-même", "!spin meme.gif"),
+    _cmd("glitch",    "!", "animations", "Distorsion RGB à l'apparition", "!glitch #nb meme.jpg"),
+    _cmd("tremble",   "!", "animations", "Tremble frénétiquement 1,5 s", "!tremble image.png"),
+    _cmd("zoom",      "!", "animations", "Zoom brutal depuis le centre", "!zoom image.png"),
+    _cmd("yeet",      "!", "animations", "Traverse l'écran (tous tes écrans) en diagonale", "!yeet #petit video.mp4"),
+    _cmd("fondu",     "!", "animations", "Apparition en fondu doux", "!fondu image.png"),
+    _cmd("flou",      "!", "animations", "Flou progressif avant apparition", "!flou image.png"),
+    _cmd("bounce",    "!", "animations", "Rebondit sur les bords des écrans (logo DVD)", "!bounce image.png"),
+    _cmd("boomerang", "!", "animations", "File jusqu'au bord et revient", "!boomerang image.png"),
+    _cmd("saute",     "!", "animations", "Sautille sur place", "!saute image.png"),
+    _cmd("orbite",    "!", "animations", "Tourne en rond", "!orbite image.png"),
+    _cmd("grand",    "#", "modificateurs", "80 % de l'écran", "#grand image.png"),
+    _cmd("petit",    "#", "modificateurs", "Miniature 180 px", "#petit image.png"),
+    _cmd("retourne", "#", "modificateurs", "Image à l'envers", "!tremble #retourne image.png"),
+    _cmd("miroir",   "#", "modificateurs", "Effet miroir horizontal", "#miroir image.png"),
+    _cmd("nb",       "#", "modificateurs", "Noir et blanc", "#nb image.png"),
+    _cmd("2ecrans",  "#", "modificateurs", "Yeet / bounce / boomerang sur tous les écrans", "!bounce #2ecrans image.png"),
+    _cmd("1ecran",   "#", "modificateurs", "Yeet / bounce / boomerang sur l'écran principal seulement", "!yeet #1ecran image.png"),
+    _cmd("vertical",   "!", "ecrans", "Tourne l'écran à 90° (chez ceux qui l'autorisent, retour auto)", "@alice !vertical"),
+    _cmd("envers",     "!", "ecrans", "Met l'écran à l'envers", "!envers !long"),
+    _cmd("horizontal", "!", "ecrans", "Remet l'écran droit", "!horizontal"),
+    _cmd("rotation",   "!", "ecrans", "Angle au choix : 90, 180 ou 270", "!rotation 270", arg="270"),
+    _cmd("fort",  "!", "son", "Son à fond, peu importe le volume", "!fort meme.mp4"),
+    _cmd("muet",  "!", "son", "Affiche sans son", "!muet clip.mp4"),
+    _cmd("long",  "!", "son", "Reste 30 secondes (écran tourné : 30 s au lieu de 10 s)", "!long photo.png"),
+    _cmd("flash", "!", "son", "Disparaît après 1 seconde", "!flash image.png"),
+]
+
+def _names_in(category):
+    return {c["name"] for c in COMMANDS if c["category"] == category}
+
+# Index « mot tapé avec son préfixe » -> entrée (alias compris). Le ciblage « @ » n'y figure pas
+# (il est libre : n'importe quel pseudo).
+COMMAND_INDEX = {}
+for _c in COMMANDS:
+    if _c["prefix"] == "@":
+        continue
+    for _n in [_c["name"]] + _c["aliases"]:
+        COMMAND_INDEX[_c["prefix"] + _n] = _c
+# Noms nus (sans préfixe) -> forme canonique avec le bon préfixe (pour les suggestions)
+_COMMAND_NAMES = {}
+for _c in COMMANDS:
+    if _c["prefix"] != "@":
+        for _n in [_c["name"]] + _c["aliases"]:
+            _COMMAND_NAMES[_n] = _c["prefix"] + _n
+
+# Messages qui déclenchent la réponse d'aide : !aide, !help…
+_HELP_TRIGGERS = {c["prefix"] + n for c in COMMANDS if c["category"] == "aide"
+                  for n in [c["name"]] + c["aliases"]}
+
+def command_label(c):
+    """Libellé affiché d'une commande : « !rotation 270 », « @pseudo »…"""
+    return f"{c['prefix']}{c['name']}" + (f" {c['arg']}" if c.get("arg") else "")
+
+def commands_by_category():
+    """[(titre, [entrées])] dans l'ordre d'affichage."""
+    return [(title, [c for c in COMMANDS if c["category"] == cat])
+            for cat, title in COMMAND_CATEGORIES]
+
+# ── Suggestions pour les commandes mal tapées ─────────────────────────────
+_CMD_TOKEN_RE = re.compile(r'(?<!\S)([!#])(\w{3,})')   # mot entier commençant par ! ou #
+_SUGGEST_CUTOFF = 0.75   # en dessous : on considère que c'est du texte / un hashtag volontaire
+
+def find_unknown_commands(text):
+    """Mots en !xxx / #xxx qui ressemblent à une commande, mais pas à une commande valide.
+    Retourne [{"token": "!chtue", "suggestion": "!chute"}, ...] (sans doublon).
+    Un mot éloigné de toute commande (« !important », « #soirée ») est ignoré."""
+    import difflib
+    out, seen = [], set()
+    for m in _CMD_TOKEN_RE.finditer(text or ""):
+        prefix, word = m.group(1), m.group(2).lower()
+        token = prefix + word
+        if token in COMMAND_INDEX or token in seen:
+            continue
+        seen.add(token)
+        if word in _COMMAND_NAMES:                       # bon mot, mauvais préfixe (#chute)
+            out.append({"token": m.group(0), "suggestion": _COMMAND_NAMES[word]})
+            continue
+        close = difflib.get_close_matches(word, list(_COMMAND_NAMES), n=1, cutoff=_SUGGEST_CUTOFF)
+        if close:
+            out.append({"token": m.group(0), "suggestion": _COMMAND_NAMES[close[0]]})
+    return out
+
+def strip_unknown_commands(text, unknown):
+    """Retire du texte les mots de commande mal tapés (pour ne pas les afficher à l'écran)."""
+    for u in unknown:
+        text = re.sub(r'(?<!\S)' + re.escape(u["token"]) + r'(?!\w)', '', text)
+    return re.sub(r'\s{2,}', ' ', text).strip()
+
+# ── Génération : !aide, README ────────────────────────────────────────────
+def build_help_embed_data():
+    """Contenu de la réponse à !aide : {"title", "description", "fields": [(nom, texte)]}.
+    Respecte les limites d'un embed Discord (description 4096, champ 1024, total 6000)."""
+    fields = []
+    for title, items in commands_by_category():
+        lines = []
+        for c in items:
+            alias = (" (" + ", ".join(c["prefix"] + a for a in c["aliases"]) + ")") if c["aliases"] else ""
+            lines.append(f"`{command_label(c)}`{alias} — {c['desc']}")
+        value = "\n".join(lines)
+        if len(value) > 1024:
+            value = value[:1020].rsplit("\n", 1)[0] + "\n…"
+        fields.append((title, value))
+    return {"title": "Commandes FileScreen", "description": COMMAND_RULE[:4096], "fields": fields}
+
+def build_help_messages(limit=2000):
+    """La même aide en texte brut, découpée en messages de ≤ `limit` caractères
+    (repli quand le bot n'a pas la permission d'envoyer des embeds)."""
+    data = build_help_embed_data()
+    blocks = ["**" + data["title"] + "**\n" + data["description"]]
+    blocks += [f"**{n}**\n{v}" for n, v in data["fields"]]
+    msgs, cur = [], ""
+    for b in blocks:
+        b = b[:limit]
+        if cur and len(cur) + 2 + len(b) > limit:
+            msgs.append(cur); cur = b
+        else:
+            cur = f"{cur}\n\n{b}" if cur else b
+    if cur: msgs.append(cur)
+    return msgs
+
+README_MARK_BEGIN = "<!-- COMMANDES:DEBUT -->"
+README_MARK_END   = "<!-- COMMANDES:FIN -->"
+
+def build_readme_table():
+    """Tableau Markdown des commandes (généré depuis le registre)."""
+    rows = ["| Catégorie | Commande | Effet | Exemple |", "|---|---|---|---|"]
+    for title, items in commands_by_category():
+        for c in items:
+            alias = (" (alias " + ", ".join(f"`{c['prefix']}{a}`" for a in c["aliases"]) + ")") if c["aliases"] else ""
+            rows.append(f"| {title} | `{command_label(c)}`{alias} | {c['desc']} | `{c['example']}` |")
+    return "\n".join(rows)
+
+def update_readme_table(path=None):
+    """Réécrit le tableau entre les marqueurs du README. Retourne True si le fichier a changé."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        raw = f.read()
+    crlf = "\r\n" in raw                 # on respecte les fins de ligne du fichier
+    src = raw.replace("\r\n", "\n")
+    pat = re.compile(re.escape(README_MARK_BEGIN) + r".*?" + re.escape(README_MARK_END), re.S)
+    if not pat.search(src):
+        raise ValueError(f"marqueurs {README_MARK_BEGIN} / {README_MARK_END} absents de {path}")
+    block = f"{README_MARK_BEGIN}\n{build_readme_table()}\n{README_MARK_END}"
+    new = pat.sub(lambda _m: block, src)
+    if new != src:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(new.replace("\n", "\r\n") if crlf else new)
+    return new != src
+
+# ════════════════════════════════════════════════════════
 #  PARSING DES COMMANDES
-#  Syntaxe supportée dans le message Discord :
+#  Syntaxe supportée dans le message Discord (voir le registre ci-dessus) :
 #    @pseudo          → ciblage (tout le monde si absent)
-#    ![anim]          → animation d'entrée : chute, spin, glitch, tremble,
-#                                             zoom, yeet, fondu, flou, bounce,
-#                                             boomerang, saute, orbite
-#    #2ecrans #1ecran → yeet / bounce / boomerang sur tous les écrans ou le principal
-#    #modif           → modificateur visuel : grand, petit, retourne, miroir,
-#                                              nb
+#    !anim            → animation d'entrée (chute, spin, glitch…)
+#    #modif           → style : grand, petit, retourne, miroir, nb, 2ecrans, 1ecran
 #    !fort  !muet     → volume override
 #    !long  !flash    → durée override
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════
 
-ANIMATIONS = {"chute", "spin", "glitch", "tremble", "zoom", "yeet", "fondu", "flou",
-              "bounce", "boomerang", "saute", "orbite"}
-MODIFIERS  = {"grand", "petit", "retourne", "miroir", "nb", "2ecrans", "1ecran"}
+ANIMATIONS = _names_in("animations")
+MODIFIERS  = _names_in("modificateurs")
+_SOUND_CMDS = _names_in("son")      # fort / muet / long / flash (leur effet est codé dans parse_commands)
 
 def parse_commands(raw_text, mention_map=None):
     """
@@ -852,6 +1036,7 @@ def parse_commands(raw_text, mention_map=None):
             modifiers.add(m.group(1).lower())
 
     # !fort / !muet / !long / !flash  (indépendants du command_prefix)
+    # (noms du registre : _SOUND_CMDS = fort, muet, long, flash)
     if re.search(r'!fort\b',  text): volume_override   = 1.0
     if re.search(r'!muet\b',  text): volume_override   = 0.0
     if re.search(r'!long\b',  text): duration_override = 30
@@ -869,7 +1054,7 @@ def parse_commands(raw_text, mention_map=None):
     # retire uniquement les #modificateurs connus (pas les hashtags libres)
     modif_pattern = '|'.join(MODIFIERS)
     clean = re.sub(rf'#({modif_pattern})\b', '', clean)
-    clean = re.sub(r'!(fort|muet|long|flash)\b', '', clean)
+    clean = re.sub(rf'!({"|".join(sorted(_SOUND_CMDS))})\b', '', clean)
     clean = re.sub(r'\s{2,}', ' ', clean).strip()
 
     return targets, animation, modifiers, volume_override, duration_override, clean
@@ -892,9 +1077,7 @@ def _destroy_active_overlays():
 
 def clear_overlay():
     """!clear — vide toute la queue ET l'overlay en cours."""
-    while not _overlay_queue.empty():
-        try: _overlay_queue.get_nowait()
-        except _queue.Empty: break
+    queue_clear_pending()
     if _app_root:
         def _do():
             _destroy_active_overlays()
@@ -919,10 +1102,346 @@ def _process_overlay_queue(app_root):
             _overlay_busy.set()
             _thread_pool.submit(
                 _prepare_and_show, app_root, item["content"], item["config"],
-                _done_cb=lambda: app_root.after(0, _overlay_busy.clear))
+                _done_cb=lambda: app_root.after(0, _overlay_busy.clear),
+                _feedback=item.get("feedback"))
         except _queue.Empty:
             pass
     app_root.after(20, _process_overlay_queue, app_root)  # [PERF] 20ms = réactif sans burn CPU
+
+# ════════════════════════════════════════════════════════
+#  CONTRÔLES DE L'HÔTE : retour visuel (réactions), ne pas déranger,
+#  personnes autorisées / bloquées, file d'attente consultable, mode panique
+#  Tout ce qui touche Discord passe par la boucle du bot (run_coroutine_threadsafe) ;
+#  rien ici ne touche tkinter en dehors de `_app_root.after(0, …)`.
+# ════════════════════════════════════════════════════════
+import itertools as _itertools
+
+_app_cfg = None          # config « vivante » de l'appli (config_data), posée au démarrage de l'UI
+
+def _host_cfg():
+    """Config à consulter pour les règles d'accès / ne pas déranger."""
+    return _app_cfg if _app_cfg is not None else bot_config
+
+def _persist_host_cfg():
+    cfg = _app_cfg
+    if cfg is None:
+        return
+    try: save_config(cfg)
+    except Exception as e: log(f"[CONFIG] Sauvegarde impossible : {e}")
+
+# ── Réactions Discord : ⏳ en file, ✅ affiché, ❌ échec, ❓ commande inconnue,
+#    🔕 ne pas déranger, 🚫 refusé. Une erreur (permission manquante…) est loggée, jamais fatale.
+async def _safe_react(message, emoji):
+    try:
+        await message.add_reaction(emoji)
+    except Exception as e:
+        log(f"[REACTION] {emoji} impossible (permission « Ajouter des réactions » ?) : {e}")
+
+async def _safe_reply(message, text):
+    try:
+        await message.reply(text, mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        log(f"[BOT] Réponse impossible : {e}")
+
+def _log_react_result(fut):
+    try:
+        exc = fut.exception()
+    except BaseException:
+        return
+    if exc is not None:
+        log(f"[REACTION] Échec : {exc}")
+
+class _Feedback:
+    """Retour visuel sur le message Discord d'origine, déclenché depuis n'importe quel thread."""
+    def __init__(self, message, loop, own_user):
+        self.message, self.loop, self.own_user = message, loop, own_user
+        self._pending = False            # ⏳ posé
+
+    def _run(self, coro):
+        lp = self.loop
+        try:
+            if lp is None or lp.is_closed():
+                coro.close(); return
+            asyncio.run_coroutine_threadsafe(coro, lp).add_done_callback(_log_react_result)
+        except Exception as e:
+            log(f"[REACTION] Impossible de planifier : {e}")
+
+    def _add(self, emoji):
+        self._run(self.message.add_reaction(emoji))
+
+    def _remove_pending(self):
+        if self._pending:
+            self._pending = False
+            self._run(self.message.remove_reaction("⏳", self.own_user))
+
+    def queued(self):                    # ⏳ un autre overlay est en cours
+        self._pending = True
+        self._add("⏳")
+    def shown(self):                     # ✅ affiché (⏳ retiré)
+        self._remove_pending(); self._add("✅")
+    def failed(self):                    # ❌ média illisible…
+        self._remove_pending(); self._add("❌")
+    def cancelled(self):                 # retiré de la file / ignoré : on enlève juste le ⏳
+        self._remove_pending()
+
+_overlay_ctx = threading.local()
+
+def _overlay_fail(msg):
+    """Note qu'un affichage a échoué (média illisible…) : l'appelant mettra ❌."""
+    log(f"[OVERLAY] {msg}")
+    _overlay_ctx.failed = True
+
+# ── Ne pas déranger ──────────────────────────────────────────────────────────
+DND_FOREVER = -1                     # valeur de config « jusqu'à réactivation »
+_dnd_until  = 0.0                    # 0 = inactif ; DND_FOREVER ; sinon horodatage de fin
+
+def load_dnd_from_config(cfg):
+    global _dnd_until
+    try: _dnd_until = float(cfg.get("dnd_until", 0) or 0)
+    except Exception: _dnd_until = 0.0
+    dnd_remaining()                  # purge si déjà expiré
+
+def dnd_remaining(now=None):
+    """None = inactif ; float('inf') = jusqu'à réactivation ; sinon secondes restantes."""
+    global _dnd_until
+    now = time.time() if now is None else now
+    u = _dnd_until
+    if not u:
+        return None
+    if u == DND_FOREVER:
+        return float("inf")
+    if u <= now:
+        _dnd_until = 0.0
+        return None
+    return u - now
+
+def dnd_active():
+    return dnd_remaining() is not None
+
+def set_dnd(minutes=None):
+    """Active « ne pas déranger » pendant `minutes` (None = jusqu'à réactivation). Sauvegardé."""
+    global _dnd_until
+    _dnd_until = DND_FOREVER if minutes is None else time.time() + minutes * 60
+    cfg = _app_cfg
+    if cfg is not None:
+        cfg["dnd_until"] = _dnd_until
+        _persist_host_cfg()
+    log(f"[DND] Ne pas déranger : {'jusqu à réactivation' if minutes is None else f'{minutes} min'}")
+
+def clear_dnd():
+    global _dnd_until
+    _dnd_until = 0.0
+    cfg = _app_cfg
+    if cfg is not None:
+        cfg["dnd_until"] = 0
+        _persist_host_cfg()
+    log("[DND] Ne pas déranger désactivé")
+
+def format_dnd_remaining(rem=None):
+    """« 12 min », « 45 s », « jusqu'à réactivation » ou « » si inactif."""
+    rem = dnd_remaining() if rem is None else rem
+    if rem is None: return ""
+    if rem == float("inf"): return "jusqu'à réactivation"
+    rem = int(rem + 0.999)
+    if rem >= 3600: return f"{rem // 3600} h {(rem % 3600) // 60:02d} min"
+    if rem >= 60:   return f"{rem // 60} min {rem % 60:02d} s"
+    return f"{rem} s"
+
+# ── Personnes autorisées / bloquées (par ID Discord ; le pseudo n'est qu'une info) ──
+ACCESS_BLOCKLIST = "blocklist"       # défaut : tout le monde sauf les bloqués
+ACCESS_ALLOWLIST = "allowlist"       # seulement les personnes autorisées
+
+def check_access(user_id, name, cfg):
+    """(autorisé ?, raison). `user_id` est None pour un GIF envoyé via l'appli (signé par un
+    pseudo, posté par le bot) : on compare alors le pseudo."""
+    def _match(entries):
+        for e in entries or []:
+            if user_id is not None:
+                if str(e.get("id", "")).strip() == str(user_id):
+                    return True
+            elif name and str(e.get("name", "")).strip().lower() == name.strip().lower():
+                return True
+        return False
+    if _match(cfg.get("blocked_users")):
+        return False, "bloqué"
+    if cfg.get("access_mode", ACCESS_BLOCKLIST) == ACCESS_ALLOWLIST:
+        me = str(cfg.get("username", "")).strip().lower()
+        if user_id is None and name and me and name.strip().lower() == me:
+            return True, ""          # mes propres GIF envoyés depuis l'appli
+        if not _match(cfg.get("allowed_users")):
+            return False, "non autorisé"
+    return True, ""
+
+def access_add(cfg, kind, user_id, name=""):
+    """Ajoute (ou met à jour le pseudo de) une personne. kind : 'blocked' | 'allowed'.
+    Retourne False si l'ID n'est pas un identifiant Discord valide."""
+    uid = re.sub(r"\D", "", str(user_id or ""))
+    if not (15 <= len(uid) <= 22):
+        return False
+    key = "blocked_users" if kind == "blocked" else "allowed_users"
+    lst = [e for e in cfg.get(key, []) if str(e.get("id")) != uid]
+    lst.append({"id": uid, "name": (name or "").strip()})
+    cfg[key] = lst
+    return True
+
+def access_remove(cfg, kind, user_id):
+    key = "blocked_users" if kind == "blocked" else "allowed_users"
+    cfg[key] = [e for e in cfg.get(key, []) if str(e.get("id")) != str(user_id)]
+
+# ── File d'attente consultable ───────────────────────────────────────────────
+_queue_seq = _itertools.count(1)
+
+def queue_snapshot():
+    """Copie de la file : liste de dicts {id, content, config, feedback, ts}."""
+    with _overlay_queue.mutex:
+        return list(_overlay_queue.queue)
+
+def queue_describe(item):
+    """« alice — gif », « bob — texte : salut… »"""
+    c = item.get("content", {})
+    kind = {"gifv": "gif", "text": "texte"}.get(c.get("type"), c.get("type", "?"))
+    extra = ""
+    if c.get("type") == "text":
+        t = parse_commands(c.get("text", "") or "")[5]
+        extra = f" : {t[:40]}{'…' if len(t) > 40 else ''}"
+    return f"{c.get('author') or '?'} — {kind}{extra}"
+
+def queue_remove(item_id):
+    """Retire un élément en attente. True s'il y était encore."""
+    found = None
+    with _overlay_queue.mutex:
+        for it in _overlay_queue.queue:
+            if it.get("id") == item_id:
+                found = it; break
+        if found is not None:
+            _overlay_queue.queue.remove(found)
+    if found is not None and found.get("feedback") is not None:
+        found["feedback"].cancelled()
+    return found is not None
+
+def queue_clear_pending():
+    """Vide la file d'attente (sans toucher à l'overlay en cours). Retourne le nombre retiré."""
+    n = 0
+    while True:
+        try: it = _overlay_queue.get_nowait()
+        except _queue.Empty: break
+        n += 1
+        if it.get("feedback") is not None:
+            it["feedback"].cancelled()
+    return n
+
+# ── Mode panique ─────────────────────────────────────────────────────────────
+PANIC_DND_MINUTES = 30
+
+def stop_all_sounds():
+    if _PYGAME_OK:
+        try: pygame.mixer.stop()
+        except Exception: pass
+        try: pygame.mixer.music.stop()
+        except Exception: pass
+
+def panic_all(minutes=PANIC_DND_MINUTES):
+    """Tout couper : file vidée, overlays fermés, écrans remis à l'endroit, sons coupés,
+    puis « ne pas déranger » pour `minutes` minutes. Appelable depuis n'importe quel thread."""
+    log("[PANIQUE] Tout couper")
+    set_dnd(minutes)                            # d'abord : plus rien n'entre pendant le nettoyage
+    clear_overlay()                             # vide la file + ferme les overlays
+    stop_all_sounds()
+    threading.Thread(target=restore_screens, daemon=True).start()
+    root = _app_root
+    if root is not None:                        # 2e passage : un overlay en cours de préparation
+        def _again():                           # a pu s'afficher entre-temps
+            _destroy_active_overlays(); _overlay_busy.clear(); stop_all_sounds()
+        try: root.after(1500, _again)
+        except Exception: pass
+
+# ── Raccourci clavier global (RegisterHotKey Win32, sans dépendance) ───────────
+_HK_MODS = {"ctrl": 0x2, "control": 0x2, "alt": 0x1, "maj": 0x4, "shift": 0x4, "win": 0x8}
+_HK_KEYS = {"esc": 0x1B, "escape": 0x1B, "echap": 0x1B, "échap": 0x1B, "espace": 0x20, "space": 0x20,
+            "pause": 0x13, "suppr": 0x2E, "delete": 0x2E, "inser": 0x2D, "insert": 0x2D,
+            "accueil": 0x24, "home": 0x24, "fin": 0x23, "end": 0x23, "tab": 0x09}
+DEFAULT_PANIC_HOTKEY = "ctrl+alt+échap"
+
+def parse_hotkey(text):
+    """« ctrl+alt+échap » -> (modificateurs, code touche) ou None si invalide
+    (il faut au moins un modificateur et exactement une touche)."""
+    mods, vk = 0, None
+    for part in re.split(r"\s*\+\s*", (text or "").strip().lower()):
+        if not part:
+            return None
+        if part in _HK_MODS:
+            mods |= _HK_MODS[part]
+        elif vk is not None:
+            return None
+        elif part in _HK_KEYS:
+            vk = _HK_KEYS[part]
+        elif re.fullmatch(r"f([1-9]|1[0-2]|1[3-9]|2[0-4])", part):
+            vk = 0x70 + int(part[1:]) - 1
+        elif re.fullmatch(r"[a-z0-9]", part):
+            vk = ord(part.upper())
+        else:
+            return None
+    if not mods or vk is None:
+        return None
+    return mods, vk
+
+class PanicHotkey:
+    """Écoute un raccourci global dans un thread dédié (boucle de messages Win32)."""
+    _WM_HOTKEY, _WM_QUIT, _NOREPEAT = 0x0312, 0x0012, 0x4000
+
+    def __init__(self, on_trigger):
+        self.on_trigger = on_trigger
+        self._thread = None
+        self._tid = None
+
+    def start(self, text):
+        """Enregistre le raccourci. Retourne (ok, message)."""
+        self.stop()
+        if sys.platform != "win32":
+            return False, "Raccourci global disponible sous Windows uniquement"
+        parsed = parse_hotkey(text)
+        if parsed is None:
+            return False, "Raccourci invalide (ex : ctrl+alt+échap, ctrl+shift+f12)"
+        mods, vk = parsed
+        ready, result = threading.Event(), {}
+
+        def _run():
+            import ctypes.wintypes as wt
+            u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+            self._tid = k32.GetCurrentThreadId()
+            ok = bool(u32.RegisterHotKey(None, 1, mods | self._NOREPEAT, vk))
+            result["ok"] = ok
+            result["err"] = ctypes.GetLastError() if not ok else 0
+            ready.set()
+            if not ok:
+                return
+            msg = wt.MSG()
+            try:
+                while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == self._WM_HOTKEY:
+                        try: self.on_trigger()
+                        except Exception as e: log(f"[PANIQUE] Erreur : {e}")
+            finally:
+                u32.UnregisterHotKey(None, 1)
+
+        self._thread = threading.Thread(target=_run, daemon=True, name="panic_hotkey")
+        self._thread.start()
+        ready.wait(2)
+        if result.get("ok"):
+            log(f"[PANIQUE] Raccourci actif : {text}")
+            return True, f"Raccourci actif : {text}"
+        self._thread = None
+        log(f"[PANIQUE] Raccourci {text} non enregistré (code {result.get('err')})")
+        return False, f"Raccourci « {text} » indisponible (déjà utilisé par une autre application ?)"
+
+    def stop(self):
+        t, tid = self._thread, self._tid
+        self._thread = None
+        if t is not None and tid:
+            try: ctypes.windll.user32.PostThreadMessageW(tid, self._WM_QUIT, 0, 0)
+            except Exception: pass
+            t.join(1)
 
 # ── helpers géométrie ──────────────────────────────────────────────────────
 def _compute_position(config, sw, sh, W, H):
@@ -1677,7 +2196,7 @@ def _apply_frame_modifiers(frame, modifiers):
     return frame
 
 
-def _prepare_and_show(app_root, content, config, _done_cb=None):
+def _prepare_and_show(app_root, content, config, _done_cb=None, _feedback=None):
     """Prépare et affiche un overlay, puis libère la file d'attente.
     Garantit que _done_cb est appelé exactement une fois, y compris quand le
     message est ignoré (ciblage @pseudo, média illisible…) : sinon la file
@@ -1690,11 +2209,20 @@ def _prepare_and_show(app_root, content, config, _done_cb=None):
             try: _done_cb()
             except Exception: pass
     shown = False
+    _overlay_ctx.failed = False
     try:
         shown = _prepare_and_show_inner(app_root, content, config, _done_once)
     finally:
         if not shown:
             _done_once()
+        # Retour visuel Discord : ✅ affiché, ❌ échec, sinon (ignoré) on retire juste le ⏳
+        if _feedback is not None:
+            if getattr(_overlay_ctx, "failed", False):
+                _feedback.failed()
+            elif shown:
+                _feedback.shown()
+            else:
+                _feedback.cancelled()
 
 def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
     """Retourne True quand un overlay a été programmé (il signalera sa fin lui-même).
@@ -1879,19 +2407,19 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                     try:
                         gif_pil = Image.open(io.BytesIO(raw))
                     except Exception as e:
-                        log(f"[OVERLAY] GIF ouverture impossible: {e}"); return
+                        _overlay_fail(f"GIF ouverture impossible: {e}"); return
                     gw, gh = gif_pil.size
                     n_src = max(1, getattr(gif_pil, "n_frames", 1))
                 else:
                     if not _CV2_OK:
-                        log("[OVERLAY] GIF vidéo : opencv indisponible"); return
+                        _overlay_fail("GIF vidéo : opencv indisponible"); return
                     raw_v = _fetch_media_bytes(sess, vid_url, timeout=25)
                     fd, tmp_vid = tempfile.mkstemp(suffix=".mp4")
                     with os.fdopen(fd, "wb") as fv:
                         fv.write(raw_v)
                     cap = cv2.VideoCapture(tmp_vid)
                     if not cap.isOpened():
-                        log("[OVERLAY] GIF vidéo illisible"); return
+                        _overlay_fail("GIF vidéo illisible"); return
                     gw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                     gh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
@@ -1900,7 +2428,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                     n_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) or int(fps * 10)
                     n_src = max(1, min(n_src, int(fps * _GIF_MAX_LOOP_S)))
                     if gw <= 0 or gh <= 0:
-                        log("[OVERLAY] GIF vidéo sans dimensions"); return
+                        _overlay_fail("GIF vidéo sans dimensions"); return
 
                 # Taille cible (#grand autorise l'agrandissement des petits GIF Tenor/Giphy)
                 if "grand" in modifiers:
@@ -1974,7 +2502,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                     except Exception: pass
 
             if not processed_frames:
-                log("[OVERLAY] GIF sans frame lisible"); return
+                _overlay_fail("GIF sans frame lisible"); return
             loop_s = sum(gif_delays) / 1000.0
             log(f"[OVERLAY] GIF préparé en {time.time() - t_prep:.1f}s")
 
@@ -2127,7 +2655,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
 
         elif msg_type == "video" and vid_url:
             if not _CV2_OK:
-                log("[OVERLAY] cv2 non disponible"); return
+                _overlay_fail("cv2 non disponible"); return
 
             # ── Téléchargement (taille plafonnée) ─────────────────────────
             fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
@@ -2142,7 +2670,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                             raise IOError(f"vidéo trop lourde (> {_VIDEO_MAX_BYTES // 1_000_000} Mo)")
                         fo.write(chunk)
             except Exception as e:
-                log(f"[OVERLAY] Vidéo ignorée : {e}")
+                _overlay_fail(f"Vidéo ignorée : {e}")
                 try: os.unlink(tmp_path)
                 except Exception: pass
                 return
@@ -2152,7 +2680,7 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
             raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
             ok_first, first_bgr = cap.read() if cap.isOpened() else (False, None)
             if not ok_first or raw_w <= 0 or raw_h <= 0:
-                log("[OVERLAY] Impossible d'ouvrir la vidéo")
+                _overlay_fail("Impossible d'ouvrir la vidéo")
                 cap.release()
                 try: os.unlink(tmp_path)
                 except Exception: pass
@@ -2459,16 +2987,25 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
             return True
 
     except Exception as e:
-        log(f"[OVERLAY] Error: {e}")
+        _overlay_fail(f"Error: {e}")
         import traceback; log(traceback.format_exc())
         _signal_done()   # libérer la queue même en cas d'erreur
 
 
 # ── overlay class ──────────────────────────────────────────────────────────
 class Overlay:
-    def show(self, content, config):
+    def show(self, content, config, feedback=None):
         log(f"[OVERLAY] Queue: {content.get('type')}")
-        _overlay_queue.put({"content": content, "config": config})
+        # Retour visuel : seulement si le message me concerne (sinon un autre hôte réagirait à ma place)
+        if feedback is not None:
+            targets = parse_commands(content.get("text", "") or "", content.get("mention_map"))[0]
+            if targets and config.get("username", "").strip().lower() not in targets:
+                feedback = None
+        waiting = _overlay_busy.is_set() or not _overlay_queue.empty()
+        _overlay_queue.put({"id": next(_queue_seq), "content": content, "config": config,
+                            "feedback": feedback, "ts": time.time()})
+        if feedback is not None and waiting:
+            feedback.queued()                     # ⏳ un autre overlay est en cours
         # ── Historique ────────────────────────────────────────────────────
         _push_history({
             "ts":     datetime.now(),
@@ -2870,6 +3407,11 @@ def send_to_discord(text):
 bot = None; bot_loop = None
 _bot_lock = threading.Lock()   # empêche les appels simultanés start/stop
 
+MSG_TOKEN_INVALID = ("Token invalide : copie-le à nouveau depuis le portail "
+                     "développeur Discord (Bot › Reset Token)")
+MSG_INTENT_MISSING = ("Active « Message Content Intent » dans le portail développeur "
+                      "Discord (onglet Bot › Privileged Gateway Intents)")
+
 def start_bot(token, cfg, on_status=None):
     """Démarre le bot dans un thread. Retourne False si une (dé)connexion est déjà en cours.
 
@@ -2923,33 +3465,102 @@ def start_bot(token, cfg, on_status=None):
                 log(f"[BOT] Rafraîchissement du lien impossible : {e}")
             return url
 
+        async def _already_answered(self, message):
+            """Plusieurs FileScreen peuvent partager le même bot : un court délai aléatoire puis un
+            coup d'œil à l'historique évitent que chacun réponde (aide, commande inconnue)."""
+            await asyncio.sleep(random.uniform(0.1, 1.2))
+            try:
+                async for m in message.channel.history(limit=15, after=message):
+                    if m.author == self.user and m.reference and m.reference.message_id == message.id:
+                        return True
+            except Exception as e:
+                log(f"[BOT] Lecture de l'historique impossible : {e}")
+            return False
+
+        async def _send_help(self, message):
+            if await self._already_answered(message):
+                return
+            data = build_help_embed_data()
+            try:
+                emb = discord.Embed(title=data["title"], description=data["description"],
+                                    color=int(_ACCENT.lstrip("#"), 16))
+                for name, value in data["fields"]:
+                    emb.add_field(name=name, value=value, inline=False)
+                await message.reply(embed=emb, mention_author=False,
+                                    allowed_mentions=discord.AllowedMentions.none())
+                return
+            except discord.Forbidden:
+                log("[BOT] !aide : pas la permission « Intégrer des liens » -> réponse en texte")
+            except Exception as e:
+                log(f"[BOT] !aide (embed) impossible : {e}")
+            for part in build_help_messages():                     # repli : texte brut ≤ 2000 car.
+                await _safe_reply(message, part)
+
         async def on_message(self, message):
-            ch_id_check = bot_config.get("channel_id", "").strip()
-            if ch_id_check and str(message.channel.id) == ch_id_check:
-                cmd = message.content.strip().lower()
-                if cmd == "!skip":
-                    skip_to_next_overlay()
-                    log("[BOT] Skip : passage au suivant")
+            ch_id = bot_config.get("channel_id", "").strip()
+            if not ch_id or str(message.channel.id) != ch_id:
+                return
+            cfg = _host_cfg()
+            sig = _FS_SIGNATURE_RE.search(message.content or "")
+            own_unsigned = (message.author == self.user and not sig)
+            author = sig.group(1).strip() if sig else message.author.display_name
+
+            # ── 0. Accès : personnes bloquées / non autorisées -> 🚫, rien d'autre ──
+            if not own_unsigned:
+                allowed, why = check_access(None if sig else message.author.id, author, cfg)
+                if not allowed:
+                    log(f"[BOT] Message de {author} refusé ({why})")
+                    await _safe_react(message, "🚫")
                     return
-                if cmd == "!clear":
-                    clear_overlay()
-                    if _rotation_state["orig"]:
-                        threading.Thread(target=restore_screens, daemon=True).start()
-                    log("[BOT] Clear : queue videe")
-                    return
+
+            # ── 1. Commandes de contrôle (pas des overlays : actives même en « ne pas déranger ») ──
+            cmd = message.content.strip().lower()
+            if cmd == "!skip":
+                skip_to_next_overlay()
+                log("[BOT] Skip : passage au suivant")
+                return
+            if cmd == "!clear":
+                clear_overlay()
+                if _rotation_state["orig"]:
+                    threading.Thread(target=restore_screens, daemon=True).start()
+                log("[BOT] Clear : queue videe")
+                return
+            if cmd in _HELP_TRIGGERS:
+                if not own_unsigned:
+                    await self._send_help(message)
+                return
 
             # GIF envoyés depuis l'onglet GIF : signés « -# 🎞 <pseudo> via FileScreen »,
             # postés par le bot -> on les affiche aussi, au nom du vrai expéditeur.
-            sig = _FS_SIGNATURE_RE.search(message.content or "")
-            if message.author == self.user and not sig: return
-            ch_id = bot_config.get("channel_id", "").strip()
-            if not ch_id or str(message.channel.id) != ch_id: return
+            if own_unsigned: return
 
-            author     = sig.group(1).strip() if sig else message.author.display_name
+            # ── 2. Ne pas déranger : ignoré (pas de mise en file) ──
+            if dnd_active():
+                log(f"[BOT] Message de {author} ignoré (ne pas déranger)")
+                await _safe_react(message, "🔕")
+                return
+
             avatar_url = "" if sig else (str(message.author.display_avatar.url) if message.author.display_avatar else "")
             msg_text   = _FS_SIGNATURE_RE.sub("", message.content or "").strip()
             sent_ts    = message.created_at.timestamp()
             log(f"[BOT] {author}: {msg_text[:60]}")
+
+            # ── Commande mal tapée (!chtue -> « tu voulais dire !chute ? ») ──
+            unknown = find_unknown_commands(msg_text)
+            if unknown:
+                await _safe_react(message, "❓")
+                tips = " ; ".join(f"{u['token']} — tu voulais dire {u['suggestion']} ?" for u in unknown[:3])
+                if not await self._already_answered(message):
+                    await _safe_reply(message, f"Commande inconnue : {tips}")
+                msg_text = strip_unknown_commands(msg_text, unknown)
+                has_media = bool(message.attachments or getattr(message, "stickers", None)
+                                 or message.embeds or _URL_RE.search(msg_text)
+                                 or _CUSTOM_EMOJI_RE.search(msg_text))
+                if not has_media and not parse_commands(msg_text, {str(u.id): u.display_name.lower()
+                                                                  for u in message.mentions})[5]:
+                    return                      # que des commandes inconnues : pas d'overlay vide
+
+            fb = _Feedback(message, asyncio.get_running_loop(), self.user)   # ⏳ / ✅ / ❌
 
             # Les <@id> du message sont toujours présents dans message.mentions
             mention_map = {str(u.id): u.display_name.lower() for u in message.mentions}
@@ -2969,13 +3580,14 @@ def start_bot(token, cfg, on_status=None):
                 threading.Thread(target=rotate_screens, args=(angle, secs), daemon=True).start()
                 overlay_instance.show({"type": "text", "author": author, "avatar_url": avatar_url,
                                        "text": f"🔄 Écran tourné ! Retour automatique dans {secs} s",
-                                       "sent_timestamp": sent_ts, "mention_map": {}}, bot_config)
+                                       "sent_timestamp": sent_ts, "mention_map": {}}, bot_config,
+                                      feedback=fb)
                 return
 
             def _push(payload):
                 payload["sent_timestamp"] = sent_ts
                 payload["mention_map"]    = mention_map
-                overlay_instance.show(payload, bot_config)
+                overlay_instance.show(payload, bot_config, feedback=fb)
 
             # Texte transmis avec le média : sans les liens, mais avec toutes les
             # commandes (@pseudo, !anim, #modif, !long, !muet…) pour qu'elles s'appliquent
@@ -3132,13 +3744,11 @@ def start_bot(token, cfg, on_status=None):
         except discord.LoginFailure:
             failed = True
             log("[BOT] Token refusé par Discord")
-            _status("error", "Token invalide : copie-le à nouveau depuis le portail "
-                             "développeur Discord (Bot › Reset Token)")
+            _status("error", MSG_TOKEN_INVALID)
         except discord.PrivilegedIntentsRequired:
             failed = True
             log("[BOT] Intent « Message Content » non activé")
-            _status("error", "Active « Message Content Intent » dans le portail développeur "
-                             "Discord (onglet Bot › Privileged Gateway Intents)")
+            _status("error", MSG_INTENT_MISSING)
         except Exception as e:
             failed = True
             log(f"[BOT] Erreur run: {e}")
@@ -3172,6 +3782,114 @@ def stop_bot():
             future.result(timeout=5)
         except Exception:
             pass
+
+# ════════════════════════════════════════════════════════
+#  ASSISTANT DE PREMIER LANCEMENT : lien d'invitation + test de connexion
+#  (l'interface de l'assistant est dans la classe de l'appli : _open_setup_wizard)
+# ════════════════════════════════════════════════════════
+DEVPORTAL_URL = "https://discord.com/developers/applications"
+
+# Permissions minimales du bot (jamais « Administrator »)
+INVITE_PERMISSIONS = [          # (nom Discord, bit, libellé français)
+    ("View Channel",         1 << 10, "Voir le salon"),
+    ("Send Messages",        1 << 11, "Envoyer des messages"),
+    ("Read Message History", 1 << 16, "Voir les anciens messages"),
+    ("Add Reactions",        1 << 6,  "Ajouter des réactions"),
+    ("Embed Links",          1 << 14, "Intégrer des liens"),
+    ("Attach Files",         1 << 15, "Joindre des fichiers"),
+]
+INVITE_PERMISSIONS_VALUE = sum(bit for _n, bit, _l in INVITE_PERMISSIONS)   # 117824
+
+def build_invite_url(app_id):
+    """Lien OAuth2 d'invitation du bot (permissions minimales). None si l'ID est invalide."""
+    app_id = re.sub(r"\s+", "", str(app_id or ""))
+    if not app_id.isdigit() or not (15 <= len(app_id) <= 22):
+        return None
+    return (f"https://discord.com/oauth2/authorize?client_id={app_id}"
+            f"&permissions={INVITE_PERMISSIONS_VALUE}&scope=bot")
+
+def parse_channel_id(text):
+    """ID de salon depuis un ID brut ou un lien (…/channels/<serveur>/<salon>). None si invalide."""
+    text = re.sub(r"\s+", "", str(text or ""))
+    m = re.search(r"/channels/\d+/(\d+)", text)
+    if m:
+        text = m.group(1)
+    return text if text.isdigit() and 15 <= len(text) <= 22 else None
+
+def test_bot_connection(token, channel_id, timeout=25):
+    """Se connecte avec ce token, vérifie l'intent Message Content, l'accès au salon et les
+    permissions. Bloquant (à lancer dans un thread). Retourne (ok, [(niveau, texte)]),
+    niveau : 'ok' | 'warn' | 'error'."""
+    lines = []
+    token = (token or "").strip().strip('"')
+    cid = parse_channel_id(channel_id)
+    if not token:
+        return False, [("error", "Aucun token saisi")]
+    if cid is None:
+        return False, [("error", "ID du salon invalide (que des chiffres : clic droit sur le salon "
+                                 "› Copier l'identifiant)")]
+
+    async def _go():
+        intents = discord.Intents.default()
+        intents.message_content = True
+        client = discord.Client(intents=intents)
+        ready = asyncio.Event()
+
+        @client.event
+        async def on_ready():
+            ready.set()
+
+        start_task = asyncio.ensure_future(client.start(token))
+        ready_task = asyncio.ensure_future(ready.wait())
+        try:
+            done, _ = await asyncio.wait({start_task, ready_task}, timeout=timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if start_task in done:
+                start_task.result()              # lève LoginFailure, PrivilegedIntentsRequired…
+            if ready_task not in done:
+                lines.append(("error", "Délai dépassé : Discord ne répond pas (connexion internet ?)"))
+                return False
+            lines.append(("ok", f"Token valide — bot « {client.user} »"))
+            lines.append(("ok", "Intent « Message Content » activé"))
+            try:
+                ch = client.get_channel(int(cid)) or await client.fetch_channel(int(cid))
+            except discord.NotFound:
+                lines.append(("error", "Salon introuvable : vérifie l'ID du salon"))
+                return False
+            except discord.Forbidden:
+                lines.append(("error", "Le bot n'a pas accès à ce salon : invite-le sur le serveur "
+                                       "(étape 3) et vérifie ses permissions sur le salon"))
+                return False
+            lines.append(("ok", f"Salon trouvé : #{getattr(ch, 'name', cid)}"))
+            guild = getattr(ch, "guild", None)
+            if guild is not None and guild.me is not None:
+                perms = ch.permissions_for(guild.me)
+                needed = [("view_channel", "Voir le salon", True), ("read_message_history", "Voir les anciens messages", True),
+                          ("send_messages", "Envoyer des messages", False), ("add_reactions", "Ajouter des réactions", False),
+                          ("embed_links", "Intégrer des liens", False)]
+                for attr, label, vital in needed:
+                    if not getattr(perms, attr, True):
+                        lines.append(("error" if vital else "warn", f"Permission manquante sur ce salon : {label}"))
+                if not any(lv == "error" for lv, _t in lines):
+                    lines.append(("ok", "Permissions du salon suffisantes"))
+            return not any(lv == "error" for lv, _t in lines)
+        except discord.LoginFailure:
+            lines.append(("error", MSG_TOKEN_INVALID)); return False
+        except discord.PrivilegedIntentsRequired:
+            lines.append(("error", MSG_INTENT_MISSING)); return False
+        except Exception as e:
+            lines.append(("error", f"Connexion impossible : {e}")); return False
+        finally:
+            for t in (start_task, ready_task):
+                t.cancel()
+            try: await client.close()
+            except Exception: pass
+
+    try:
+        ok = asyncio.run(_go())
+    except Exception as e:
+        return False, lines + [("error", f"Test impossible : {e}")]
+    return ok, lines
 
 # ── couleurs ───────────────────────────────────────────────────────────────
 C_BG         = "#0b0b14"
@@ -3406,7 +4124,19 @@ def _build_memedrop_app_class():
             self._build_ui()
             self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
             self._tray_icon = None
+            # Contrôles de l'hôte : config partagée, ne pas déranger, raccourci panique
+            global _app_cfg
+            _app_cfg = self.config_data
+            load_dnd_from_config(self.config_data)
+            self._panic_hotkey = PanicHotkey(self._panic_from_thread)
+            self._apply_panic_hotkey()
             self._start_tray()
+            self.after(1000, self._ctrl_tick)
+            # Assistant de premier lancement : seulement s'il manque le token ou le salon
+            # (config pré-remplie par _brand_defaults -> jamais ouvert automatiquement)
+            if (not self.config_data.get("token", "").strip()
+                    or not self.config_data.get("channel_id", "").strip()) and "--minimized" not in sys.argv:
+                self.after(700, self._open_setup_wizard)
             # Connexion automatique si le token et le salon sont renseignés
             if (self.config_data.get("auto_connect", True)
                     and self.config_data.get("token", "").strip()
@@ -3430,8 +4160,27 @@ def _build_memedrop_app_class():
                     _img = _bg.convert("RGB")
                 except Exception:
                     _img = _PILtray.new("RGB", (64, 64), (230, 51, 51))
+                def _dnd_title(item=None):
+                    rem = dnd_remaining()
+                    return "Ne pas déranger" + (f" ({format_dnd_remaining(rem)})" if rem is not None else "")
+                def _dnd(minutes):
+                    def _f(icon=None, item=None):
+                        set_dnd(minutes)
+                        self._refresh_tray_menu()
+                    return _f
+                def _dnd_off(icon=None, item=None):
+                    clear_dnd(); self._refresh_tray_menu()
                 menu = pystray.Menu(
                     pystray.MenuItem("Ouvrir FileScreen", self._show_from_tray, default=True),
+                    pystray.MenuItem("Tout couper (panique)", lambda icon=None, item=None: self._panic_from_thread()),
+                    pystray.MenuItem(_dnd_title, pystray.Menu(
+                        pystray.MenuItem("15 minutes", _dnd(15)),
+                        pystray.MenuItem("30 minutes", _dnd(30)),
+                        pystray.MenuItem("1 heure", _dnd(60)),
+                        pystray.MenuItem("Jusqu'à réactivation", _dnd(None)),
+                        pystray.MenuItem("Désactiver", _dnd_off, enabled=lambda item: dnd_active()),
+                    )),
+                    pystray.Menu.SEPARATOR,
                     pystray.MenuItem("Effacer l'écran", lambda icon=None, item=None: clear_overlay()),
                     pystray.MenuItem("Rétablir l'orientation de l'écran", lambda icon=None, item=None: restore_screens()),
                     pystray.Menu.SEPARATOR,
@@ -3443,6 +4192,13 @@ def _build_memedrop_app_class():
             except Exception as _e:
                 self._tray_icon = None
                 log(f"[TRAY] pystray non disponible : {_e}")
+
+        def _refresh_tray_menu(self):
+            """Réévalue les libellés du menu de la zone de notification (temps restant…)."""
+            try:
+                if self._tray_icon is not None:
+                    self._tray_icon.update_menu()
+            except Exception: pass
 
         def _hide_to_tray(self):
             if self._tray_icon is not None:
@@ -3456,6 +4212,8 @@ def _build_memedrop_app_class():
 
         def _quit_app(self, icon=None, item=None):
             try: restore_screens()
+            except Exception: pass
+            try: self._panic_hotkey.stop()
             except Exception: pass
             if self._tray_icon:
                 try:
@@ -3531,6 +4289,7 @@ def _build_memedrop_app_class():
                 ("GIF",        "🎞", "GIF"),
                 ("Réglages",   "⚙",  "Réglages"),
                 ("Connexion",  "🔗", "Connexion"),
+                ("Contrôle",   "🛡",  "Contrôle"),
                 ("Commandes",  "📋", "Commandes"),
                 ("Historique", "📜", "Historique"),
             ]
@@ -3652,6 +4411,13 @@ def _build_memedrop_app_class():
                 font=(_FONT, 10), text_color=C_MUTED)
             self._lbl_status_top.pack(side="left")
 
+            # Ne pas déranger (temps restant) + bouton panique, toujours visibles
+            ctk.CTkButton(right, text="⛔", width=34, height=28, fg_color="#7f1d1d", hover_color="#b91c1c",
+                          corner_radius=8, font=(_FONT, 12), command=self._do_panic
+                          ).pack(side="right", padx=(10, 0))
+            self._lbl_dnd_top = ctk.CTkLabel(right, text="", font=(_FONT, 10, "bold"), text_color=C_RED)
+            self._lbl_dnd_top.pack(side="right", padx=(8, 0))
+
             # Ligne de séparation bas
             tk.Frame(parent, bg=C_BORD, height=1).pack(fill="x")
 
@@ -3708,6 +4474,7 @@ def _build_memedrop_app_class():
             {"GIF":        self._tab_gif,
              "Réglages":   self._tab_reglages,
              "Connexion":  self._tab_connexion,
+             "Contrôle":   self._tab_controle,
              "Commandes":  self._tab_commandes,
              "Historique": self._tab_historique}[name]()
 
@@ -4086,6 +4853,10 @@ def _build_memedrop_app_class():
                 height=46, fg_color=C_RED, hover_color=C_RED_H, corner_radius=12,
                 font=(_FONT, 13, "bold"), command=self._save_connection
             ).pack(fill="x", padx=16, pady=(2, 4))
+            ctk.CTkButton(self._content, text="🧭  Assistant de configuration pas à pas",
+                height=38, fg_color=C_CARD2, hover_color=C_BORD, corner_radius=12,
+                font=(_FONT, 12), command=self._open_setup_wizard
+            ).pack(fill="x", padx=16, pady=(2, 4))
 
             # ── Statut ────────────────────────────────────────────────────
             self._section("STATUT DE CONNEXION")
@@ -4170,6 +4941,8 @@ def _build_memedrop_app_class():
                 self._set_conn_detail("L'ID du salon ne doit contenir que des chiffres "
                                       "(clic droit sur le salon › Copier l'identifiant)", C_RED)
                 return False
+            if not token:
+                keyring_set_token("")        # champ vidé volontairement : on efface aussi le coffre
             self.config_data["token"]      = token
             self.config_data["channel_id"] = channel
             self.config_data["username"]   = self._entry_username.get().strip().lstrip("@")
@@ -4253,81 +5026,46 @@ def _build_memedrop_app_class():
         #  ONGLET COMMANDES
         # ══════════════════════════════════════════════════════════════════
         def _tab_commandes(self):
+            """Généré depuis le registre COMMANDS : une seule source de vérité."""
             if not hasattr(self, "_cmd_color_labels"):
                 self._cmd_color_labels = []
-            def _cmd_card(parent, items, color=None):
+            def _cmd_card(items):
                 card = self._card(pady=3)
-                for i, (cmd, desc) in enumerate(items):
+                for i, c in enumerate(items):
                     row = tk.Frame(card, bg=C_CARD)
                     row.pack(fill="x", padx=16, pady=6)
-                    lbl = tk.Label(row, text=cmd, font=(_FONT_MONO, 11, "bold"),
-                             fg=color or C_RED, bg=C_CARD, width=14, anchor="w")
+                    lbl = tk.Label(row, text=command_label(c), font=(_FONT_MONO, 11, "bold"),
+                             fg=C_RED, bg=C_CARD, width=14, anchor="w")
                     lbl.pack(side="left")
                     self._cmd_color_labels.append(lbl)
-                    tk.Label(row, text=desc, font=(_FONT, 10),
-                             fg=C_SUB, bg=C_CARD, anchor="w"
+                    alias = ("  (alias " + ", ".join(c["prefix"] + a for a in c["aliases"]) + ")") if c["aliases"] else ""
+                    tk.Label(row, text=c["desc"] + alias, font=(_FONT, 10),
+                             fg=C_SUB, bg=C_CARD, anchor="w", justify="left", wraplength=330
                              ).pack(side="left", padx=8)
                     if i < len(items) - 1:
                         tk.Frame(card, bg=C_BORD, height=1).pack(fill="x", padx=12)
 
-            self._section("CONTRÔLE")
-            _cmd_card(None, [
-                ("!skip",  "Ferme l'affichage en cours, passe au suivant"),
-                ("!clear", "Ferme tout et vide la file d'attente"),
-            ])
+            self._section("LA RÈGLE")
+            card0 = self._card()
+            for sym, txt in (("!", "comportement / action : animation, son, durée, écran, contrôle"),
+                             ("#", "style / apparence du média : taille, miroir, noir & blanc, zone des effets"),
+                             ("@", "destinataire : cible un pseudo précis")):
+                r = tk.Frame(card0, bg=C_CARD); r.pack(fill="x", padx=16, pady=5)
+                tk.Label(r, text=sym, font=(_FONT_MONO, 13, "bold"), fg=C_RED, bg=C_CARD, width=3,
+                         anchor="w").pack(side="left")
+                tk.Label(r, text=txt, font=(_FONT, 10), fg=C_SUB, bg=C_CARD, anchor="w", justify="left",
+                         wraplength=380).pack(side="left")
 
-            self._section("CIBLAGE")
-            _cmd_card(None, [
-                ("(rien)",       "Envoie à tout le monde  (défaut)"),
-                ("@pseudo",      "Envoie uniquement à ce pseudo"),
-                ("@alice @bob",  "Envoie à plusieurs personnes"),
-            ])
-
-            self._section("ANIMATIONS   !nom")
-            _cmd_card(None, [
-                ("!chute",   "Tombe du haut avec rebond"),
-                ("!spin",    "Arrive en tournant sur lui-même"),
-                ("!glitch",  "Distorsion RGB à l'apparition"),
-                ("!tremble", "Tremble frénétiquement 1.5s"),
-                ("!zoom",    "Zoom brutal depuis le centre"),
-                ("!yeet",    "Traverse l'écran (tous tes écrans) en diagonale"),
-                ("!fondu",   "Apparition en fondu doux"),
-                ("!flou",    "Flou progressif avant apparition"),
-                ("!bounce",  "Rebondit sur les bords des écrans (logo DVD)"),
-                ("!boomerang", "File jusqu'au bord et revient"),
-                ("!saute",   "Sautille sur place"),
-                ("!orbite",  "Tourne en rond"),
-            ])
-
-            self._section("MODIFICATEURS   #nom")
-            _cmd_card(None, [
-                ("#grand",    "80% de l'écran"),
-                ("#petit",    "Miniature 180px"),
-                ("#retourne", "Image à l'envers"),
-                ("#miroir",   "Effet miroir horizontal"),
-                ("#nb",       "Noir et blanc"),
-                ("#2ecrans",  "Yeet / bounce sur tous les écrans"),
-                ("#1ecran",   "Yeet / bounce sur l'écran principal seulement"),
-            ], color=C_RED)
-
-            self._section("ÉCRANS")
-            _cmd_card(None, [
-                ("!vertical",   "Tourne l'écran à 90°"),
-                ("!envers",     "Met l'écran à l'envers"),
-                ("!horizontal", "Remet l'écran droit"),
-                ("!rotation 270", "Angle au choix : 90, 180, 270"),
-            ])
-            tk.Label(self._content, text=f"   Uniquement chez ceux qui l'autorisent (Réglages) · retour auto "
-                                         f"après {SCREEN_ROTATION_S} s ({SCREEN_ROTATION_LONG_S} s avec !long)",
-                     font=(_FONT, 9), fg=C_MUTED, bg=C_BG, anchor="w").pack(fill="x", padx=18)
-
-            self._section("SON & DURÉE")
-            _cmd_card(None, [
-                ("!fort",  "Son à fond peu importe le volume"),
-                ("!muet",  "Affiche sans son"),
-                ("!long",  "Reste 30 secondes"),
-                ("!flash", "Disparaît après 1 seconde"),
-            ], color=C_RED)
+            for title, items in commands_by_category():
+                if title == "Aide":
+                    self._section("AIDE   (dans le salon Discord)")
+                else:
+                    self._section(title.upper())
+                _cmd_card(items)
+                if title == "Écrans":
+                    tk.Label(self._content, text=f"   Uniquement chez ceux qui l'autorisent (Réglages) · retour auto "
+                                                 f"après {SCREEN_ROTATION_S} s ({SCREEN_ROTATION_LONG_S} s avec !long)",
+                             font=(_FONT, 9), fg=C_MUTED, bg=C_BG, anchor="w").pack(fill="x", padx=18)
 
             self._section("EXEMPLES")
             card5 = self._card()
@@ -4343,6 +5081,414 @@ def _build_memedrop_app_class():
                          fg=C_SUB, bg=C_CARD, anchor="w"
                          ).pack(anchor="w", padx=16, pady=4)
             ctk.CTkFrame(card5, fg_color="transparent", height=4).pack()
+
+        # ═════════════════════════════════════════════════════
+        #  ONGLET CONTRÔLE : panique, ne pas déranger, file d'attente, accès
+        # ═════════════════════════════════════════════════════
+        def _small_btn(self, parent, text, cmd, width=None, danger=False):
+            return ctk.CTkButton(parent, text=text, command=cmd, height=30,
+                                 width=width or max(60, 9 * len(text) + 20),
+                                 fg_color="#7f1d1d" if danger else C_CARD2,
+                                 hover_color="#991b1b" if danger else C_BORD,
+                                 corner_radius=8, font=(_FONT, 11))
+
+        def _tab_controle(self):
+            # ── Mode panique ─────────────────────────────────────────
+            self._section("MODE PANIQUE")
+            card = self._card()
+            row = tk.Frame(card, bg=C_CARD); row.pack(fill="x", padx=16, pady=14)
+            ctk.CTkButton(row, text="⛔  Tout couper", height=42, width=150,
+                          fg_color="#b91c1c", hover_color="#dc2626", corner_radius=10,
+                          font=(_FONT, 13, "bold"), command=self._do_panic).pack(side="left")
+            tk.Label(row, text=f"Vide la file, ferme les overlays, remet les écrans droits,\n"
+                               f"coupe les sons, puis « ne pas déranger » {PANIC_DND_MINUTES} min.",
+                     font=(_FONT, 9), fg=C_MUTED, bg=C_CARD, justify="left").pack(side="left", padx=12)
+            self._divider(card)
+            hk = tk.Frame(card, bg=C_CARD); hk.pack(fill="x", padx=16, pady=(10, 2))
+            tk.Label(hk, text="Raccourci global", font=(_FONT, 11), fg=C_TEXT, bg=C_CARD).pack(side="left")
+            self._small_btn(hk, "Appliquer", lambda: self._apply_panic_hotkey(self._entry_hotkey.get())
+                            ).pack(side="right")
+            self._entry_hotkey = ctk.CTkEntry(hk, width=160, height=30, fg_color=C_CARD2,
+                                              border_color=C_BORD, font=(_FONT, 11))
+            self._entry_hotkey.pack(side="right", padx=8)
+            self._entry_hotkey.insert(0, self.config_data.get("panic_hotkey", DEFAULT_PANIC_HOTKEY))
+            self._lbl_hotkey = tk.Label(card, text=getattr(self, "_hotkey_msg", ""), font=(_FONT, 9),
+                                        fg=C_SUB, bg=C_CARD, justify="left", anchor="w", wraplength=420)
+            self._lbl_hotkey.pack(fill="x", padx=18, pady=(0, 10))
+
+            # ── Ne pas déranger ──────────────────────────────────────
+            self._section("NE PAS DÉRANGER")
+            card2 = self._card()
+            self._lbl_dnd_state = tk.Label(card2, text="", font=(_FONT, 12, "bold"), bg=C_CARD,
+                                           anchor="w")
+            self._lbl_dnd_state.pack(fill="x", padx=18, pady=(14, 2))
+            tk.Label(card2, text="Pendant ce mode, les messages sont ignorés (pas mis en file) et le bot réagit 🔕.",
+                     font=(_FONT, 9), fg=C_MUTED, bg=C_CARD, anchor="w", wraplength=440, justify="left"
+                     ).pack(fill="x", padx=18)
+            brow = tk.Frame(card2, bg=C_CARD); brow.pack(fill="x", padx=16, pady=12)
+            for label, mins in (("15 min", 15), ("30 min", 30), ("1 h", 60), ("Jusqu'à réactivation", None)):
+                self._small_btn(brow, label, lambda m=mins: self._set_dnd_ui(m)).pack(side="left", padx=(0, 6))
+            self._small_btn(brow, "Désactiver", self._clear_dnd_ui).pack(side="right")
+
+            # ── File d'attente ───────────────────────────────────────
+            self._section("FILE D'ATTENTE")
+            card3 = self._card()
+            head = tk.Frame(card3, bg=C_CARD); head.pack(fill="x", padx=16, pady=(12, 4))
+            self._lbl_queue_count = tk.Label(head, text="", font=(_FONT, 11, "bold"), fg=C_TEXT, bg=C_CARD)
+            self._lbl_queue_count.pack(side="left")
+            self._small_btn(head, "Vider la file", self._clear_queue_ui, danger=True).pack(side="right")
+            self._queue_rows = tk.Frame(card3, bg=C_CARD)
+            self._queue_rows.pack(fill="x", padx=16, pady=(0, 10))
+            self._queue_sig = None
+            self._refresh_queue_list(force=True)
+
+            # ── Accès ────────────────────────────────────────────────
+            self._section("QUI PEUT M'ENVOYER DES OVERLAYS ?")
+            card4 = self._card()
+            mode_lbls = {ACCESS_BLOCKLIST: "Tout le monde sauf les bloqués",
+                         ACCESS_ALLOWLIST: "Seulement les autorisés"}
+            self._access_mode_lbls = mode_lbls
+            self._seg_access = ctk.CTkSegmentedButton(
+                card4, values=list(mode_lbls.values()), command=self._set_access_mode,
+                selected_color=C_RED, selected_hover_color=C_RED_H, unselected_color=C_CARD2,
+                font=(_FONT, 11))
+            self._seg_access.set(mode_lbls.get(self.config_data.get("access_mode", ACCESS_BLOCKLIST),
+                                               mode_lbls[ACCESS_BLOCKLIST]))
+            self._seg_access.pack(fill="x", padx=16, pady=(14, 4))
+            tk.Label(card4, text="Les personnes sont repérées par leur ID Discord (le pseudo n'est qu'une info). "
+                                 "Un message refusé reçoit 🚫. Pour copier un ID : Réglages Discord › Avancés › "
+                                 "Mode développeur, puis clic droit sur la personne › Copier l'identifiant.",
+                     font=(_FONT, 9), fg=C_MUTED, bg=C_CARD, anchor="w", wraplength=440, justify="left"
+                     ).pack(fill="x", padx=18, pady=(0, 10))
+            self._access_frames = {}
+            for kind, title in (("blocked", "BLOQUÉS"), ("allowed", "AUTORISÉS")):
+                self._section(title)
+                c = self._card()
+                rows = tk.Frame(c, bg=C_CARD); rows.pack(fill="x", padx=16, pady=(10, 2))
+                self._access_frames[kind] = rows
+                self._render_access(kind)
+                addr = tk.Frame(c, bg=C_CARD); addr.pack(fill="x", padx=16, pady=(4, 12))
+                e_id = ctk.CTkEntry(addr, placeholder_text="ID Discord", width=170, height=30,
+                                    fg_color=C_CARD2, border_color=C_BORD, font=(_FONT, 11))
+                e_id.pack(side="left")
+                e_nm = ctk.CTkEntry(addr, placeholder_text="Pseudo (info)", width=120, height=30,
+                                    fg_color=C_CARD2, border_color=C_BORD, font=(_FONT, 11))
+                e_nm.pack(side="left", padx=6)
+                self._small_btn(addr, "Ajouter",
+                                lambda k=kind, a=e_id, b=e_nm: self._add_access(k, a, b)).pack(side="left")
+            ctk.CTkFrame(self._content, fg_color="transparent", height=14).pack()
+            self._refresh_dnd_label()
+
+        # ── Panique ─────────────────────────────────────────────────────
+        def _do_panic(self):
+            panic_all()
+            self._after_panic()
+
+        def _after_panic(self):
+            self._toast(f"Tout coupé — ne pas déranger {PANIC_DND_MINUTES} min")
+            self._refresh_dnd_label()
+            self._refresh_queue_list(force=True)
+            self._refresh_tray_menu()
+
+        def _panic_from_thread(self):
+            """Menu de la zone de notification / raccourci : thread non-UI -> after(0)."""
+            panic_all()
+            try: self.after(0, self._after_panic)
+            except Exception: pass
+
+        def _apply_panic_hotkey(self, text=None):
+            text = (text or self.config_data.get("panic_hotkey") or DEFAULT_PANIC_HOTKEY).strip().lower()
+            ok, msg = self._panic_hotkey.start(text)
+            if ok:
+                self.config_data["panic_hotkey"] = text
+                save_config(self.config_data)
+            self._hotkey_msg = ("✓ " if ok else "✗ ") + msg
+            lbl = getattr(self, "_lbl_hotkey", None)
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text=self._hotkey_msg, fg=C_GREEN if ok else C_RED)
+            except Exception: pass
+
+        # ── Ne pas déranger ──────────────────────────────────────────────
+        def _set_dnd_ui(self, minutes):
+            set_dnd(minutes)
+            self._refresh_dnd_label(); self._refresh_tray_menu()
+
+        def _clear_dnd_ui(self):
+            clear_dnd()
+            self._refresh_dnd_label(); self._refresh_tray_menu()
+
+        def _refresh_dnd_label(self):
+            rem = dnd_remaining()
+            txt = (f"🔕  Actif — {format_dnd_remaining(rem)}" + ("" if rem == float("inf") else " restant")
+                   if rem is not None else "Désactivé — les messages s'affichent normalement")
+            for name, top in (("_lbl_dnd_state", False), ("_lbl_dnd_top", True)):
+                w = getattr(self, name, None)
+                try:
+                    if w is None or not w.winfo_exists(): continue
+                    if top:
+                        w.configure(text=(f"🔕 {format_dnd_remaining(rem)}  " if rem is not None else ""))
+                    else:
+                        w.configure(text=txt, fg=C_RED if rem is not None else C_SUB)
+                except Exception: pass
+
+        def _ctrl_tick(self):
+            """Chaque seconde : temps restant (barre du haut, onglet), file d'attente affichée."""
+            try:
+                self._refresh_dnd_label()
+                if self._active_tab == "Contrôle":
+                    self._refresh_queue_list()
+            except Exception as e:
+                log(f"[UI] tick : {e}")
+            self.after(1000, self._ctrl_tick)
+
+        # ── File d'attente ───────────────────────────────────────────────
+        def _refresh_queue_list(self, force=False):
+            rows = getattr(self, "_queue_rows", None)
+            try:
+                if rows is None or not rows.winfo_exists(): return
+            except Exception: return
+            snap = queue_snapshot()
+            sig = (tuple(it.get("id") for it in snap), _overlay_busy.is_set())
+            if sig == getattr(self, "_queue_sig", None) and not force:
+                return
+            self._queue_sig = sig
+            for w in rows.winfo_children():
+                w.destroy()
+            busy = "Un overlay est en cours d'affichage · " if _overlay_busy.is_set() else ""
+            self._lbl_queue_count.configure(text=f"{busy}{len(snap)} en attente")
+            if not snap:
+                tk.Label(rows, text="Aucun élément en attente", font=(_FONT, 10), fg=C_MUTED,
+                         bg=C_CARD).pack(anchor="w", pady=4)
+            for it in snap[:30]:
+                r = tk.Frame(rows, bg=C_CARD); r.pack(fill="x", pady=2)
+                tk.Label(r, text=queue_describe(it), font=(_FONT, 10), fg=C_SUB, bg=C_CARD,
+                         anchor="w").pack(side="left")
+                ctk.CTkButton(r, text="✕", width=28, height=24, fg_color=C_CARD2, hover_color="#7f1d1d",
+                              corner_radius=6, font=(_FONT, 11),
+                              command=lambda i=it.get("id"): self._remove_queue_item(i)).pack(side="right")
+            if len(snap) > 30:
+                tk.Label(rows, text=f"… et {len(snap) - 30} autre(s)", font=(_FONT, 9), fg=C_MUTED,
+                         bg=C_CARD).pack(anchor="w")
+
+        def _remove_queue_item(self, item_id):
+            queue_remove(item_id)
+            self._refresh_queue_list(force=True)
+
+        def _clear_queue_ui(self):
+            n = queue_clear_pending()
+            self._toast(f"{n} élément(s) retiré(s) de la file")
+            self._refresh_queue_list(force=True)
+
+        # ── Accès ────────────────────────────────────────────────────────
+        def _set_access_mode(self, label):
+            inv = {v: k for k, v in self._access_mode_lbls.items()}
+            self.config_data["access_mode"] = inv.get(label, ACCESS_BLOCKLIST)
+            save_config(self.config_data)
+
+        def _render_access(self, kind):
+            rows = self._access_frames[kind]
+            for w in rows.winfo_children():
+                w.destroy()
+            entries = self.config_data.get("blocked_users" if kind == "blocked" else "allowed_users", [])
+            if not entries:
+                tk.Label(rows, text="Personne", font=(_FONT, 10), fg=C_MUTED, bg=C_CARD).pack(anchor="w")
+            for e in entries:
+                r = tk.Frame(rows, bg=C_CARD); r.pack(fill="x", pady=2)
+                tk.Label(r, text=f"{e.get('name') or '(sans pseudo)'}  ·  {e.get('id')}",
+                         font=(_FONT, 10), fg=C_SUB, bg=C_CARD, anchor="w").pack(side="left")
+                ctk.CTkButton(r, text="Retirer", width=60, height=24, fg_color=C_CARD2, hover_color=C_BORD,
+                              corner_radius=6, font=(_FONT, 10),
+                              command=lambda k=kind, i=e.get("id"): self._remove_access(k, i)).pack(side="right")
+
+        def _add_access(self, kind, e_id, e_nm):
+            if not access_add(self.config_data, kind, e_id.get(), e_nm.get()):
+                self._toast("ID Discord invalide (15 à 22 chiffres)", error=True)
+                return
+            save_config(self.config_data)
+            e_id.delete(0, "end"); e_nm.delete(0, "end")
+            self._render_access(kind)
+
+        def _remove_access(self, kind, uid):
+            access_remove(self.config_data, kind, uid)
+            save_config(self.config_data)
+            self._render_access(kind)
+
+        # ═════════════════════════════════════════════════════
+        #  ASSISTANT DE CONFIGURATION (bot perso) — pas à pas
+        #  S'ouvre seul si aucun token / salon n'est configuré ; accessible
+        #  ensuite depuis l'onglet Connexion.
+        # ═════════════════════════════════════════════════════
+        def _open_setup_wizard(self):
+            import webbrowser
+            old = getattr(self, "_wz_win", None)
+            try:
+                if old is not None and old.winfo_exists():
+                    old.lift(); old.focus_force(); return
+            except Exception: pass
+            win = ctk.CTkToplevel(self)
+            win.title("Assistant de configuration — FileScreen")
+            win.geometry("580x640")
+            win.resizable(False, False)
+            win.configure(fg_color=C_BG)
+            win.transient(self)
+            self._wz_win = win
+            v = {"app_id": tk.StringVar(), "token": tk.StringVar(value=""),
+                 "channel": tk.StringVar(value=self.config_data.get("channel_id", "")), "tested": False}
+            if self.config_data.get("token", "") and self.config_data.get("token", "") != _BRAND_TOKEN:
+                v["token"].set(self.config_data.get("token", ""))
+            steps = ["Créer le bot", "Message Content", "Inviter le bot", "Token", "Salon", "Tester"]
+            state = {"i": 0}
+
+            head = tk.Frame(win, bg=C_TOPBAR); head.pack(fill="x")
+            lbl_title = tk.Label(head, text="", font=(_FONT, 15, "bold"), fg=C_TEXT, bg=C_TOPBAR, anchor="w")
+            lbl_title.pack(fill="x", padx=20, pady=(14, 0))
+            lbl_step = tk.Label(head, text="", font=(_FONT, 9), fg=C_MUTED, bg=C_TOPBAR, anchor="w")
+            lbl_step.pack(fill="x", padx=20, pady=(0, 12))
+            body = tk.Frame(win, bg=C_BG); body.pack(fill="both", expand=True, padx=22, pady=14)
+            foot = tk.Frame(win, bg=C_BG); foot.pack(fill="x", padx=22, pady=(0, 16))
+            btn_prev = ctk.CTkButton(foot, text="◀  Précédent", width=120, height=36, fg_color=C_CARD2,
+                                     hover_color=C_BORD, corner_radius=10, font=(_FONT, 12))
+            btn_prev.pack(side="left")
+            btn_next = ctk.CTkButton(foot, text="Suivant  ▶", width=140, height=36, fg_color=C_RED,
+                                     hover_color=C_RED_H, corner_radius=10, font=(_FONT, 12, "bold"))
+            btn_next.pack(side="right")
+
+            def _text(txt, color=None, bold=False, pady=(0, 8)):
+                tk.Label(body, text=txt, font=(_FONT, 11, "bold" if bold else "normal"), fg=color or C_SUB,
+                         bg=C_BG, anchor="w", justify="left", wraplength=520).pack(fill="x", pady=pady)
+
+            def _link(url, label=None):
+                l = tk.Label(body, text=label or url, font=(_FONT, 11, "underline"), fg="#5b9bff", bg=C_BG,
+                             cursor="hand2", anchor="w", wraplength=520, justify="left")
+                l.pack(fill="x", pady=(0, 8))
+                l.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
+                return l
+
+            def _entry(var, placeholder, show=None):
+                e = ctk.CTkEntry(body, textvariable=var, placeholder_text=placeholder, height=40,
+                                 fg_color=C_CARD2, border_color=C_BORD, font=(_FONT, 12), show=show or "")
+                e.pack(fill="x", pady=(0, 8)); return e
+
+            def _render():
+                i = state["i"]
+                for w in body.winfo_children():
+                    w.destroy()
+                lbl_title.configure(text=steps[i])
+                lbl_step.configure(text=f"Étape {i + 1} sur {len(steps)}")
+                btn_prev.configure(state="normal" if i else "disabled")
+                btn_next.configure(text="Enregistrer et fermer" if i == len(steps) - 1 else "Suivant  ▶")
+                if i == 0:
+                    _text("1) Crée une application et un bot sur le portail développeur Discord.", bold=True, color=C_TEXT)
+                    _link(DEVPORTAL_URL)
+                    _text("• Clique sur « New Application », donne-lui un nom (ex : FileScreen).\n"
+                          "• Dans le menu de gauche, ouvre l'onglet « Bot » : le bot existe déjà "
+                          "(sinon « Add Bot »).")
+                elif i == 1:
+                    _text("2) Active l'intent « Message Content ».", bold=True, color=C_TEXT)
+                    _text("Sans lui, le bot ne peut pas lire le texte ni les liens des messages.\n\n"
+                          "• Onglet « Bot » › section « Privileged Gateway Intents ».\n"
+                          "• Active « MESSAGE CONTENT INTENT ».\n"
+                          "• Clique sur « Save Changes » (en bas de la page).")
+                    _link(DEVPORTAL_URL, "Ouvrir le portail développeur")
+                elif i == 2:
+                    _text("3) Invite le bot sur ton serveur.", bold=True, color=C_TEXT)
+                    _text("Colle l'identifiant de l'application (onglet « General Information » › Application ID) :")
+                    e = _entry(v["app_id"], "Ex : 123456789012345678")
+                    out = tk.Frame(body, bg=C_BG); out.pack(fill="x")
+                    def _upd(*_):
+                        if not out.winfo_exists(): return
+                        for w in out.winfo_children(): w.destroy()
+                        url = build_invite_url(v["app_id"].get())
+                        if not url:
+                            tk.Label(out, text="Saisis l'ID de l'application pour générer le lien.",
+                                     font=(_FONT, 10), fg=C_MUTED, bg=C_BG).pack(anchor="w"); return
+                        l = tk.Label(out, text="➜ Ouvrir le lien d'invitation", font=(_FONT, 11, "underline"),
+                                     fg="#5b9bff", bg=C_BG, cursor="hand2", anchor="w")
+                        l.pack(fill="x", pady=(0, 4))
+                        l.bind("<Button-1>", lambda ev, u=url: webbrowser.open(u))
+                        def _copy(u=url):
+                            self.clipboard_clear(); self.clipboard_append(u); self._toast("Lien copié")
+                        ctk.CTkButton(out, text="Copier le lien", width=120, height=28, fg_color=C_CARD2,
+                                      hover_color=C_BORD, corner_radius=8, font=(_FONT, 11),
+                                      command=_copy).pack(anchor="w", pady=(0, 8))
+                    v["app_id"].trace_add("write", _upd); _upd()
+                    perms = "\n".join(f"  ✓ {lab}  ({name})" for name, _b, lab in INVITE_PERMISSIONS)
+                    _text("Permissions demandées (le strict minimum, jamais « Administrator ») :\n" + perms,
+                          pady=(8, 0))
+                elif i == 3:
+                    _text("4) Colle le token du bot.", bold=True, color=C_TEXT)
+                    _text("Portail développeur › onglet « Bot » › « Reset Token » › « Copy ».\n"
+                          "Ne le partage jamais : il donne le contrôle du bot. FileScreen le range dans "
+                          "le Gestionnaire d'identifiants Windows.")
+                    _entry(v["token"], "Colle ton token ici…", show="*")
+                elif i == 4:
+                    _text("5) Colle l'ID du salon à écouter.", bold=True, color=C_TEXT)
+                    _text("• Discord › Paramètres utilisateur › Avancés › active le « Mode développeur ».\n"
+                          "• Clic droit sur le salon › « Copier l'identifiant du salon ».\n"
+                          "(Un lien de salon collé en entier fonctionne aussi.)")
+                    _entry(v["channel"], "Ex : 1234567890123456789")
+                else:
+                    _text("6) Teste la connexion.", bold=True, color=C_TEXT)
+                    _text("Le test se connecte au bot, vérifie l'intent Message Content, l'accès au salon et "
+                          "les permissions.")
+                    res = tk.Frame(body, bg=C_BG); res.pack(fill="x", pady=(6, 0))
+                    def _show(ok, lines):
+                        for w in res.winfo_children(): w.destroy()
+                        v["tested"] = ok
+                        col = {"ok": C_GREEN, "warn": "#f59e0b", "error": C_RED}
+                        ico = {"ok": "✓", "warn": "⚠", "error": "✗"}
+                        for lv, t in lines:
+                            tk.Label(res, text=f"{ico[lv]}  {t}", font=(_FONT, 11), fg=col[lv], bg=C_BG,
+                                     anchor="w", justify="left", wraplength=520).pack(fill="x", pady=2)
+                        tk.Label(res, text="Tout est bon : tu peux enregistrer." if ok else
+                                 "Corrige le point signalé (bouton « Précédent »), puis reteste.",
+                                 font=(_FONT, 11, "bold"), fg=C_GREEN if ok else C_RED, bg=C_BG,
+                                 anchor="w").pack(fill="x", pady=(8, 0))
+                    def _run_test():
+                        for w in res.winfo_children(): w.destroy()
+                        tk.Label(res, text="Connexion en cours…", font=(_FONT, 11), fg=C_SUB,
+                                 bg=C_BG).pack(anchor="w")
+                        tok, ch = v["token"].get(), v["channel"].get()
+                        def _work():
+                            ok, lines = test_bot_connection(tok, ch)
+                            try: self.after(0, lambda: res.winfo_exists() and _show(ok, lines))
+                            except Exception: pass
+                        threading.Thread(target=_work, daemon=True).start()
+                    ctk.CTkButton(body, text="🔌  Tester la connexion", height=40, fg_color=C_RED,
+                                  hover_color=C_RED_H, corner_radius=10, font=(_FONT, 12, "bold"),
+                                  command=_run_test).pack(fill="x", pady=(4, 0))
+                    res.lift()
+
+            def _prev():
+                if state["i"] > 0:
+                    state["i"] -= 1; _render()
+
+            def _next():
+                if state["i"] < len(steps) - 1:
+                    state["i"] += 1; _render(); return
+                token = v["token"].get().strip().strip('"')
+                channel = parse_channel_id(v["channel"].get()) or ""
+                if not token or not channel:
+                    self._toast("Token et ID du salon requis (étapes 4 et 5)", error=True); return
+                self.config_data["token"] = token
+                self.config_data["channel_id"] = channel
+                save_config(self.config_data)
+                global bot_config
+                bot_config.update(self.config_data)
+                log("[CONFIG] Configuration enregistrée par l'assistant")
+                win.destroy()
+                if self._active_tab == "Connexion":
+                    self._switch_tab("Connexion")
+                if not self.bot_running:
+                    self._toggle_bot()
+                else:
+                    self._toast("Configuration enregistrée — reconnecte le bot pour l'appliquer")
+
+            btn_prev.configure(command=_prev)
+            btn_next.configure(command=_next)
+            _render()
+            win.after(150, lambda: (win.lift(), win.focus_force()))
 
         # ══════════════════════════════════════════════════════════════════
         #  ONGLET HISTORIQUE
@@ -4941,8 +6087,6 @@ def _build_memedrop_app_class():
             grid = getattr(self, "_gif_grid", None)
             if grid is None or not grid.winfo_exists():
                 return
-            if not token:
-                keyring_set_token("")        # champ vidé volontairement : on efface aussi le coffre
             for w in grid.winfo_children():
                 w.destroy()
             box = tk.Frame(grid, bg=C_BG); box.pack(fill="x", pady=40)
@@ -5305,6 +6449,15 @@ def _build_memedrop_app_class():
 
 
 # ── splash + lancement ─────────────────────────────────────────────────────
+if __name__ == "__main__" and "--gen-readme" in sys.argv:
+    # python main.py --gen-readme : régénère le tableau des commandes du README (sans lancer l'appli)
+    try:
+        print("README.md mis à jour" if update_readme_table() else "README.md déjà à jour")
+        sys.exit(0)
+    except Exception as _e:
+        print(f"Erreur : {_e}")
+        sys.exit(1)
+
 if __name__ == "__main__":
     # ── Instance unique : mutex Windows ────────────────────────────────────
     # Si une instance tourne déjà, on la ramène au premier plan et on quitte.
