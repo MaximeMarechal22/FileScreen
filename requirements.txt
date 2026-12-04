@@ -7,3 +7,4 @@ opencv-python
 static-ffmpeg
 numpy
 pystray
+keyring

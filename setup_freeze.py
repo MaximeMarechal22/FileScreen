@@ -27,6 +27,9 @@ setup(
             "packages": [
                 "customtkinter", "discord", "aiohttp", "PIL", "pygame", "cv2",
                 "numpy", "static_ffmpeg", "pystray", "requests", "certifi", "tkinter",
+                # token dans le Gestionnaire d'identifiants Windows : keyring charge son backend
+                # (keyring.backends.Windows -> win32ctypes) et ses utilitaires jaraco dynamiquement
+                "keyring", "keyring.backends", "win32ctypes", "jaraco", "more_itertools",
             ],
             # import optionnel (try/except) -> cx_Freeze ne le détecte pas tout seul
             "includes": ["_brand_defaults"] if (ROOT / "_brand_defaults.py").exists() else [],

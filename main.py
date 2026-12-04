@@ -262,6 +262,80 @@ def _write_json_atomic(path, data):
         os.fsync(f.fileno())
     os.replace(tmp, path)
 
+# ── token dans le Gestionnaire d'identifiants Windows (keyring) ───────────
+# Le token d'un utilisateur n'est plus écrit en clair dans filescreen_config.json :
+# il vit dans le coffre Windows. Si keyring échoue (backend absent, coffre
+# verrouillé…), on se replie sur le JSON avec un avertissement : jamais de plantage.
+# Le token embarqué par défaut (_brand_defaults) n'est jamais recopié dans keyring
+# tant que l'utilisateur ne l'a pas remplacé par le sien.
+_KEYRING_SERVICE = "FileScreen"
+_KEYRING_ACCOUNT = "bot_token"
+_keyring_backend = None          # None = pas encore initialisé, False = indisponible
+_keyring_last    = None          # dernière valeur connue du coffre (évite des écritures inutiles)
+
+def _get_keyring():
+    """Backend keyring utilisable, ou None (avec un avertissement dans le journal)."""
+    global _keyring_backend
+    if _keyring_backend is None:
+        try:
+            import keyring
+            backend = None
+            if sys.platform == "win32":
+                try:     # explicite : fiable aussi dans l'exe gelé (entry points absents)
+                    from keyring.backends.Windows import WinVaultKeyring
+                    backend = WinVaultKeyring()
+                except Exception:
+                    backend = None
+            _keyring_backend = backend or keyring.get_keyring()
+        except Exception as e:
+            log(f"[SECURITE] keyring indisponible, token conservé dans le fichier de config : {e}")
+            _keyring_backend = False
+    return _keyring_backend or None
+
+def keyring_get_token():
+    """Token enregistré dans le coffre Windows ('' si absent ou coffre indisponible)."""
+    global _keyring_last
+    kr = _get_keyring()
+    if kr is None:
+        return ""
+    try:
+        tok = kr.get_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT) or ""
+        _keyring_last = tok
+        return tok
+    except Exception as e:
+        log(f"[SECURITE] Lecture du coffre impossible : {e}")
+        return ""
+
+def keyring_set_token(token):
+    """Enregistre (ou, si vide, supprime) le token dans le coffre. True si c'est fait."""
+    global _keyring_last
+    kr = _get_keyring()
+    if kr is None:
+        return False
+    try:
+        if _keyring_last == token:
+            return True
+        if token:
+            kr.set_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT, token)
+        else:
+            try: kr.delete_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
+            except Exception: pass
+        _keyring_last = token
+        return True
+    except Exception as e:
+        log(f"[SECURITE] Écriture dans le coffre impossible, repli sur le fichier de config : {e}")
+        return False
+
+def _split_token_for_disk(token):
+    """Décide où vit le token : retourne ce qui doit être écrit dans le JSON ('' si coffre/défaut)."""
+    token = (token or "").strip()
+    if not token or token == _BRAND_TOKEN:
+        return ""                            # le token embarqué n'est jamais écrit sur disque
+                                             # (vider le coffre = action explicite : keyring_set_token(""))
+    if keyring_set_token(token):
+        return ""
+    return token                             # repli : en clair dans le JSON (avertissement déjà loggé)
+
 def load_config():
     cfg    = DEFAULT_CONFIG.copy()
     main   = _read_json_file(CONFIG_FILE)
@@ -280,6 +354,19 @@ def load_config():
             if not str(cfg.get(k, "")).strip() and str(backup.get(k, "")).strip():
                 cfg[k] = backup[k]
                 restored = True
+
+    # Token : migration du clair vers le coffre Windows, puis lecture depuis le coffre.
+    json_token = str(cfg.get("token", "")).strip()
+    if json_token and json_token != _BRAND_TOKEN:
+        if keyring_set_token(json_token):            # migration : sera retiré du JSON à la réécriture
+            log("[SECURITE] Token déplacé du fichier de config vers le Gestionnaire d'identifiants Windows")
+            restored = True
+        else:
+            log("[SECURITE] Avertissement : le token reste en clair dans le fichier de config")
+    else:
+        stored = keyring_get_token()
+        cfg["token"] = stored                        # '' si rien -> repli sur le token embarqué ci-dessous
+
     # Bot/salon pré-configurés : complète ce qui est resté vide (ancien utilisateur
     # qui met à jour, config réinitialisée…) pour que l'app reste connectée.
     for k, v in (("token", _BRAND_TOKEN), ("channel_id", _BRAND_CHANNEL)):
@@ -293,6 +380,8 @@ def load_config():
 
 def save_config(cfg):
     data = dict(cfg)
+    if "token" in data:
+        data["token"] = _split_token_for_disk(data["token"])     # jamais de token en clair si le coffre marche
     with _config_lock:
         _write_json_atomic(CONFIG_FILE, data)
         try:
@@ -4852,6 +4941,8 @@ def _build_memedrop_app_class():
             grid = getattr(self, "_gif_grid", None)
             if grid is None or not grid.winfo_exists():
                 return
+            if not token:
+                keyring_set_token("")        # champ vidé volontairement : on efface aussi le coffre
             for w in grid.winfo_children():
                 w.destroy()
             box = tk.Frame(grid, bg=C_BG); box.pack(fill="x", pady=40)
