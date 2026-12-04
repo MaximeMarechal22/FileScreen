@@ -1,4 +1,4 @@
-# Release automatique : on incrémente APP_VERSION (main.py), on commit, on tague
+# Release automatique : on incrémente APP_VERSION (config.py), on commit, on tague
 # vX.Y.Z, on pousse le tag -> la CI construit l'installeur et publie la release.
 name: Release
 
@@ -25,14 +25,14 @@ jobs:
 
       - name: Vérifier que le tag correspond à APP_VERSION
         run: |
-          $m = Select-String -Path main.py -Pattern '^APP_VERSION = "([^"]+)"'
-          if (-not $m) { throw 'APP_VERSION introuvable dans main.py' }
+          $m = Select-String -Path config.py -Pattern '^APP_VERSION = "([^"]+)"'
+          if (-not $m) { throw 'APP_VERSION introuvable dans config.py' }
           $version = $m.Matches[0].Groups[1].Value
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME -replace '^v', ''
             if ($tag -ne $version) {
-              throw "Le tag '$env:GITHUB_REF_NAME' ne correspond pas à APP_VERSION '$version' (main.py). Incrémentez APP_VERSION, commitez, puis retaguez."
+              throw "Le tag '$env:GITHUB_REF_NAME' ne correspond pas à APP_VERSION '$version' (config.py). Incrémentez APP_VERSION, commitez, puis retaguez."
             }
           } else {
             Write-Host "Lancement manuel : version $version (pas de tag, la release sera ignorée)."

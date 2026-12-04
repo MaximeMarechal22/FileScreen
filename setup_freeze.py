@@ -14,7 +14,7 @@ from cx_Freeze import Executable, setup
 
 ROOT = Path(__file__).resolve().parent
 VERSION = re.search(r'^APP_VERSION = "([^"]+)"',
-                    (ROOT / "main.py").read_text(encoding="utf-8"), re.M).group(1)
+                    (ROOT / "config.py").read_text(encoding="utf-8"), re.M).group(1)
 
 setup(
     name="FileScreen",
@@ -23,16 +23,20 @@ setup(
     options={
         "build_exe": {
             "build_exe": str(ROOT / "dist" / "FileScreen"),
-            # modules importés dynamiquement par main.py (chargement différé)
+            # modules importés dynamiquement (chargement différé) + paquets internes de l'appli
+            # (ui est importé après le splash, une fois les bibliothèques lourdes chargées)
             "packages": [
                 "customtkinter", "discord", "aiohttp", "PIL", "pygame", "cv2",
                 "numpy", "static_ffmpeg", "pystray", "requests", "certifi", "tkinter",
                 # token dans le Gestionnaire d'identifiants Windows : keyring charge son backend
                 # (keyring.backends.Windows -> win32ctypes) et ses utilitaires jaraco dynamiquement
                 "keyring", "keyring.backends", "win32ctypes", "jaraco", "more_itertools",
+                # paquets de FileScreen (découpage de main.py)
+                "bot", "overlay", "ui", "updater",
             ],
             # import optionnel (try/except) -> cx_Freeze ne le détecte pas tout seul
-            "includes": ["_brand_defaults"] if (ROOT / "_brand_defaults.py").exists() else [],
+            "includes": ["config", "commands", "libs", "theme"]
+                        + (["_brand_defaults"] if (ROOT / "_brand_defaults.py").exists() else []),
             "include_msvcr": True,
         }
     },

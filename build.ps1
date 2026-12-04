@@ -4,13 +4,13 @@
 #    powershell -ExecutionPolicy Bypass -File build.ps1
 #
 #  Résultat : dist\FileScreen_Setup.exe  (à joindre à la release GitHub vX.Y.Z)
-#  La version est lue dans APP_VERSION (main.py).
+#  La version est lue dans APP_VERSION (config.py).
 # ─────────────────────────────────────────────────────────────────────────────
 param([switch]$SkipInstaller)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$version = (Select-String -Path main.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+$version = (Select-String -Path config.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
 Write-Host "== FileScreen $version ==" -ForegroundColor Cyan
 
 # 1) Environnement de build isolé

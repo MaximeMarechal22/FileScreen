@@ -38,7 +38,7 @@ Les commandes s'écrivent directement dans le message Discord, avec le lien ou t
 
 Une commande mal tapée (`!chtue`) reçoit un ❓ et une réponse du bot : « Commande inconnue : !chtue — tu voulais dire !chute ? ». Les hashtags ou mots éloignés de toute commande ne déclenchent rien.
 
-> Le tableau ci-dessous est **généré** depuis le registre des commandes de `main.py` (`python main.py --gen-readme`) : ne le modifie pas à la main.
+> Le tableau ci-dessous est **généré** depuis le registre des commandes de `commands.py` (`python main.py --gen-readme`) : ne le modifie pas à la main.
 
 <!-- COMMANDES:DEBUT -->
 | Catégorie | Commande | Effet | Exemple |
@@ -146,7 +146,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Pour régénérer le tableau des commandes de ce README après avoir modifié le registre `COMMANDS` de `main.py` :
+Pour régénérer le tableau des commandes de ce README après avoir modifié le registre `COMMANDS` de `commands.py` :
 
 ```bash
 python main.py --gen-readme
@@ -156,7 +156,7 @@ python main.py --gen-readme
 
 ## Publier une mise à jour (pour les développeurs)
 
-1. Incrémente `APP_VERSION` dans `main.py` (ex: `"2.5.0"`)
+1. Incrémente `APP_VERSION` dans `config.py` (ex: `"2.5.0"`)
 2. Compile l'installeur : `powershell -ExecutionPolicy Bypass -File build.ps1`
    (prérequis : Python 3.14 et [Inno Setup 6](https://jrsoftware.org/isinfo.php) — `winget install JRSoftware.InnoSetup`).
    Résultat : `dist\FileScreen_Setup.exe`
