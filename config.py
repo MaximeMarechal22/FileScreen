@@ -1,4 +1,4 @@
-﻿"""Configuration : constantes, chemins, lecture/écriture de la config, token (keyring), journal, démarrage avec Windows."""
+"""Configuration : constantes, chemins, lecture/écriture de la config, token (keyring), journal, démarrage avec Windows."""
 
 import sys
 import threading
