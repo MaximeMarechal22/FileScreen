@@ -1,0 +1,78 @@
+# Release automatique : on incrémente APP_VERSION (main.py), on commit, on tague
+# vX.Y.Z, on pousse le tag -> la CI construit l'installeur et publie la release.
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Vérifier que le tag correspond à APP_VERSION
+        run: |
+          $m = Select-String -Path main.py -Pattern '^APP_VERSION = "([^"]+)"'
+          if (-not $m) { throw 'APP_VERSION introuvable dans main.py' }
+          $version = $m.Matches[0].Groups[1].Value
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($tag -ne $version) {
+              throw "Le tag '$env:GITHUB_REF_NAME' ne correspond pas à APP_VERSION '$version' (main.py). Incrémentez APP_VERSION, commitez, puis retaguez."
+            }
+          } else {
+            Write-Host "Lancement manuel : version $version (pas de tag, la release sera ignorée)."
+          }
+
+      - name: Installer Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Installation d''Inno Setup impossible' }
+          }
+
+      - name: Vérifier les secrets
+        env:
+          FILESCREEN_TOKEN: ${{ secrets.FILESCREEN_TOKEN }}
+          FILESCREEN_CHANNEL: ${{ secrets.FILESCREEN_CHANNEL }}
+        run: |
+          if (-not $env:FILESCREEN_TOKEN) { throw 'Secret FILESCREEN_TOKEN manquant (Settings > Secrets and variables > Actions)' }
+          if (-not $env:FILESCREEN_CHANNEL) { throw 'Secret FILESCREEN_CHANNEL manquant (Settings > Secrets and variables > Actions)' }
+
+      # build.ps1 : venv, dépendances + cx_Freeze, make_brand_defaults.py
+      # (lit FILESCREEN_TOKEN / FILESCREEN_CHANNEL, n'affiche jamais le token),
+      # ffmpeg, cx_Freeze, puis Inno Setup -> dist\FileScreen_Setup.exe
+      - name: Construire l'installeur
+        env:
+          FILESCREEN_TOKEN: ${{ secrets.FILESCREEN_TOKEN }}
+          FILESCREEN_CHANNEL: ${{ secrets.FILESCREEN_CHANNEL }}
+        run: ./build.ps1
+
+      - name: Vérifier l'installeur
+        run: |
+          if (-not (Test-Path dist\FileScreen_Setup.exe)) { throw 'dist\FileScreen_Setup.exe introuvable' }
+
+      - name: Publier la release GitHub
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/FileScreen_Setup.exe
+          generate_release_notes: true
+
+      - name: Nettoyer _brand_defaults.py
+        if: always()
+        run: Remove-Item -Force -ErrorAction SilentlyContinue _brand_defaults.py
