@@ -1,4 +1,4 @@
-"""Configuration : constantes, chemins, lecture/écriture de la config, token (keyring), journal, démarrage avec Windows."""
+﻿"""Configuration : constantes, chemins, lecture/écriture de la config, token (keyring), journal, démarrage avec Windows."""
 
 import sys
 import threading
@@ -8,7 +8,7 @@ from datetime import datetime
 
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.7.1"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.8.0"   # ← à incrémenter à chaque release publiée sur GitHub
 # ── config ─────────────────────────────────────────────────────────────────
 # Le fichier de config est stocké HORS du dossier d'installation : une mise à
 # jour (ou une réinstallation) ne le touche jamais. Une copie de secours est
