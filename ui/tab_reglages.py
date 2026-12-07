@@ -22,14 +22,9 @@ class ReglagesTabMixin:
         # ── AUDIO ─────────────────────────────────────────────────────
         self._section("AUDIO")
         card = self._card()
-        self._sl_vol   = self._slider_row(card, "Volume", 0, 100,
-                                           self.config_data.get("volume", 50),
-                                           lambda v: f"{v}%",
-                                           on_change=self._auto_save)
-        self._divider(card)
         self._sw_sound = self._switch_row(card, "Son d'annonce",
                                            self.config_data.get("announce_sound", True),
-                                           "Bip à chaque nouveau média",
+                                           "Bip à chaque nouveau média · son toujours à 100 %",
                                            on_change=self._auto_save)
         self._divider(card)
         self._sw_text  = self._switch_row(card, "Messages texte",
@@ -276,7 +271,7 @@ class ReglagesTabMixin:
 
     def _recolor_active_tab(self):
         try:
-            for attr in ["_sl_vol", "_sl_dur"]:
+            for attr in ["_sl_dur"]:
                 sl = getattr(self, attr, None)
                 if sl:
                     sl.configure(button_color=theme.C_RED, button_hover_color=theme.C_RED_H,
@@ -391,7 +386,6 @@ class ReglagesTabMixin:
         self._refresh_accent()
 
     def _auto_save(self, *_):
-        self.config_data["volume"]           = int(self._sl_vol.get())
         self.config_data["announce_sound"]   = self._sw_sound.get() == 1
         self.config_data["show_text"]        = self._sw_text.get() == 1
         self.config_data["display_duration"] = int(self._sl_dur.get())

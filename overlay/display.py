@@ -107,9 +107,8 @@ def _prepare_and_show_inner(app_root, content, config, _done_cb=None):
                 return
 
         duration = dur_override if dur_override is not None else int(config.get("display_duration", 8))
-        volume   = config.get("volume", 50)
-        if vol_override is not None:
-            volume = int(vol_override * 100)
+        # Son bloqué à 100 % : seul !muet le coupe pour un message
+        volume = 0 if vol_override == 0.0 else 100
 
         BAR_H = 10
         # sw/sh doivent être lus dans le thread tkinter principal ; on les lit ici

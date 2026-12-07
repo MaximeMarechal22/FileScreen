@@ -70,7 +70,7 @@ Une commande mal tapée (`!chtue`) reçoit un ❓ et une réponse du bot : « Co
 | Écrans | `!envers` | Met l'écran à l'envers | `!envers !long` |
 | Écrans | `!horizontal` | Remet l'écran droit | `!horizontal` |
 | Écrans | `!rotation 270` | Angle au choix : 90, 180 ou 270 | `!rotation 270` |
-| Son & durée | `!fort` | Son à fond, peu importe le volume | `!fort meme.mp4` |
+| Son & durée | `!fort` | Son à fond (déjà le cas : le son est bloqué à 100 %) | `!fort meme.mp4` |
 | Son & durée | `!muet` | Affiche sans son | `!muet clip.mp4` |
 | Son & durée | `!long` | Reste 30 secondes (écran tourné : 30 s au lieu de 10 s) | `!long photo.png` |
 | Son & durée | `!flash` | Disparaît après 1 seconde | `!flash image.png` |

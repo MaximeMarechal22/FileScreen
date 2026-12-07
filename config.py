@@ -8,7 +8,7 @@ from datetime import datetime
 
 
 # ── Version de l'application ───────────────────────────────────────────────
-APP_VERSION = "2.8.0"   # ← à incrémenter à chaque release publiée sur GitHub
+APP_VERSION = "2.8.1"   # ← à incrémenter à chaque release publiée sur GitHub
 # ── config ─────────────────────────────────────────────────────────────────
 # Le fichier de config est stocké HORS du dossier d'installation : une mise à
 # jour (ou une réinstallation) ne le touche jamais. Une copie de secours est
@@ -28,7 +28,7 @@ except Exception:
 
 DEFAULT_CONFIG = {
     "token": _BRAND_TOKEN, "channel_id": _BRAND_CHANNEL, "username": "",
-    "volume": 50, "announce_sound": True, "display_duration": 8,
+    "announce_sound": True, "display_duration": 8,
     "random_position": False, "position": "haut", "show_text": True,
     "accent_color": "#e63333",
     "auto_update_check": True,

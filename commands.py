@@ -64,7 +64,7 @@ COMMANDS = [
     _cmd("envers",     "!", "ecrans", "Met l'écran à l'envers", "!envers !long"),
     _cmd("horizontal", "!", "ecrans", "Remet l'écran droit", "!horizontal"),
     _cmd("rotation",   "!", "ecrans", "Angle au choix : 90, 180 ou 270", "!rotation 270", arg="270"),
-    _cmd("fort",  "!", "son", "Son à fond, peu importe le volume", "!fort meme.mp4"),
+    _cmd("fort",  "!", "son", "Son à fond (déjà le cas : le son est bloqué à 100 %)", "!fort meme.mp4"),
     _cmd("muet",  "!", "son", "Affiche sans son", "!muet clip.mp4"),
     _cmd("long",  "!", "son", "Reste 30 secondes (écran tourné : 30 s au lieu de 10 s)", "!long photo.png"),
     _cmd("flash", "!", "son", "Disparaît après 1 seconde", "!flash image.png"),
